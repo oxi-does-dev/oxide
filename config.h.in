@@ -1,0 +1,8 @@
+#ifndef OX_CONFIG_H
+#define OX_CONFIG_H
+
+#mesondefine OXIDE_HAS_XWAYLAND
+
+#mesondefine OXIDE_VERSION
+
+#endif
