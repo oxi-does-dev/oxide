@@ -32,6 +32,9 @@ is passed to the application. Scrolling with *Super* held rotates the ring.
 resizes it from the nearest corner. A window moved or resized this way
 becomes floating and stays above the layout; *Super+Shift+M* puts it back.
 
+Key bindings are matched by physical key (evdev keycode), so they behave
+identically in the *us* and *ru* layouts.
+
 # IPC
 
 The client speaks to the running compositor through

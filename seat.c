@@ -532,24 +532,21 @@ handle_media_keybinding(struct ox_server *server, xkb_keysym_t sym)
 }
 
 /* Super-based actions, mirroring the driftwm bindings the user is used to
- * (see ~/.config/driftwm/config.toml). */
+ * (see ~/.config/driftwm/config.toml).  Bindings match evdev keycodes, so
+ * the layout (us/ru) does not matter: the same physical keys always fire. */
 static bool
-handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers)
+handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
 {
 	bool shift = (modifiers & WLR_MODIFIER_SHIFT) != 0;
 	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
 	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
 
-	/* With Shift held xkbcommon reports the shifted keysym ("T"), while
-	 * the bindings below are written for the base keys ("t"). */
-	sym = xkb_keysym_to_lower(sym);
-
-	switch (sym) {
-	case XKB_KEY_Return:
-	case XKB_KEY_KP_Enter:
+	switch (keycode) {
+	case KEY_ENTER:
+	case KEY_KPENTER:
 		ox_spawn(terminal_cmd());
 		return true;
-	case XKB_KEY_t:
+	case KEY_T:
 		if (alt) {
 			ox_spawn("foot");
 		} else if (shift) {
@@ -558,66 +555,66 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 			ox_spawn("kitty");
 		}
 		return true;
-	case XKB_KEY_q:
+	case KEY_Q:
 		if (shift) {
 			server_terminate(server);
 		} else if (server->focused != NULL) {
 			server->focused->impl->close(server->focused);
 		}
 		return true;
-	case XKB_KEY_d:
+	case KEY_D:
 		ox_signal("launcher");
 		return true;
-	case XKB_KEY_v:
+	case KEY_V:
 		ox_signal("clipboard");
 		return true;
-	case XKB_KEY_a:
+	case KEY_A:
 		if (!shift) {
 			ox_signal("ai");
 			return true;
 		}
 		return false;
-	case XKB_KEY_space:
-	case XKB_KEY_x:
-		if (shift && sym == XKB_KEY_space) {
+	case KEY_SPACE:
+	case KEY_X:
+		if (shift && keycode == KEY_SPACE) {
 			orbit_toggle_tile_mode(server);
 		} else {
 			orbit_toggle_focus_mode(server);
 		}
 		return true;
-	case XKB_KEY_f:
+	case KEY_F:
 		if (shift) {
 			orbit_toggle_tile_mode(server);
 		} else {
 			orbit_toggle_focus_mode(server);
 		}
 		return true;
-	case XKB_KEY_m:
+	case KEY_M:
 		if (shift) {
 			orbit_toggle_floating(server);
 		} else {
 			orbit_toggle_focus_mode(server);
 		}
 		return true;
-	case XKB_KEY_s:
+	case KEY_S:
 		if (shift) {
 			ox_spawn_home(".local/bin/driftshell-shot", NULL);
 			return true;
 		}
 		return false;
-	case XKB_KEY_c:
+	case KEY_C:
 		if (shift) {
 			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
 			return true;
 		}
 		return false;
-	case XKB_KEY_r:
+	case KEY_R:
 		if (shift) {
 			ox_spawn_home(".local/bin/driftshell-record", NULL);
 			return true;
 		}
 		return false;
-	case XKB_KEY_g:
+	case KEY_G:
 		if (shift) {
 			ox_signal("drawclear");
 			return true;
@@ -627,16 +624,16 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 			return true;
 		}
 		return false;
-	case XKB_KEY_l:
+	case KEY_L:
 		ox_spawn("swaylock -f -c 0a0f0f --grace-sec 2 -K");
 		return true;
-	case XKB_KEY_Left:
-	case XKB_KEY_k:
+	case KEY_LEFT:
+	case KEY_K:
 		orbit_cycle(server, -1);
 		return true;
-	case XKB_KEY_Right:
-	case XKB_KEY_j:
-	case XKB_KEY_Tab:
+	case KEY_RIGHT:
+	case KEY_J:
+	case KEY_TAB:
 		orbit_cycle(server, shift ? -1 : 1);
 		return true;
 	default:
@@ -645,31 +642,43 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 }
 
 static bool
-handle_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers)
+handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t *syms, int nsyms,
+		  uint32_t modifiers)
 {
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
-		return handle_logo_keybinding(server, sym, modifiers);
+		return handle_logo_keybinding(server, keycode, modifiers);
 	}
 
-	/* Alt+Tab cycles the ring, like in driftwm. */
-	if ((modifiers & WLR_MODIFIER_ALT) != 0 && sym == XKB_KEY_Tab) {
+	/* Alt+Tab cycles the ring, like in driftwm.  Match the keycode so
+	 * that the binding survives a layout switch as well. */
+	if ((modifiers & WLR_MODIFIER_ALT) != 0 && keycode == KEY_TAB) {
 		orbit_cycle(server, (modifiers & WLR_MODIFIER_SHIFT) ? -1 : 1);
 		return true;
 	}
 
-	if (server->allow_vt_switch && sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
-		if (wlr_backend_is_multi(server->backend)) {
-			if (server->session) {
-				unsigned vt = sym - XKB_KEY_XF86Switch_VT_1 + 1;
-				wlr_session_change_vt(server->session, vt);
+	for (int i = 0; i < nsyms; i++) {
+		xkb_keysym_t sym = syms[i];
+		if (server->allow_vt_switch && sym >= XKB_KEY_XF86Switch_VT_1 &&
+		    sym <= XKB_KEY_XF86Switch_VT_12) {
+			if (wlr_backend_is_multi(server->backend)) {
+				if (server->session) {
+					unsigned vt = sym - XKB_KEY_XF86Switch_VT_1 + 1;
+					wlr_session_change_vt(server->session, vt);
+				}
 			}
+			wlr_idle_notifier_v1_notify_activity(server->idle, server->seat->seat);
+			return true;
 		}
-		wlr_idle_notifier_v1_notify_activity(server->idle, server->seat->seat);
-		return true;
 	}
 
+	/* Media keys stay symbol-based (their keysyms do not depend on the
+	 * layout) but must ignore lock modifiers such as Caps or Num. */
 	if ((modifiers & (WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) == 0) {
-		return handle_media_keybinding(server, sym);
+		for (int i = 0; i < nsyms; i++) {
+			if (handle_media_keybinding(server, syms[i])) {
+				return true;
+			}
+		}
 	}
 	return false;
 }
@@ -690,9 +699,7 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 	seat->modifiers = modifiers;
 
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		for (int i = 0; i < nsyms; i++) {
-			handled = handle_keybinding(seat->server, syms[i], modifiers) || handled;
-		}
+		handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
 	}
 
 	if (!handled) {
