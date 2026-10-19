@@ -1,61 +1,126 @@
-# Cage: a Wayland kiosk
+# Oxide
 
-<img src="https://www.hjdskes.nl/img/projects/cage/cage.svg" alt="Cage's logo" width="150px" align="right">
+Oxide — Wayland-композитор на базе [Cage](https://github.com/cage-kiosk/cage)
+(wlroots 0.20) с оконной моделью **«Орбита»**. Форк сохраняет простоту cage,
+но вместо одного maximized-окна показывает все приложения одновременно:
 
-This is Cage, a Wayland kiosk. A kiosk runs a single, maximized
-application.
+- сфокусированное окно — **ядро** в центре (60% × 56% рабочей области);
+- остальные окна — **живые миниатюры** на эллипсе вокруг ядра
+  (масштаб 0.20–0.30, прозрачность и z-порядок зависят от глубины);
+- смена фокуса вращает кольцо: передний спутник летит в центр, прежнее
+  ядро уходит в хвост кольца;
+- режим фокуса (`Super+F`) разворачивает ядро на всю рабочую область,
+  кольцо растворяется.
 
-This README is only relevant for development resources and instructions. For a
-description of Cage and installation instructions for end-users, please see
-[its project page](https://www.hjdskes.nl/projects/cage) and [the
-Wiki](https://github.com/cage-kiosk/cage/wiki/).
-See [the man page](./cage.1.scd) for a list of possible environment variables and run options.
+Панели и прочие клиенты `wlr-layer-shell` поддерживаются: `background` и
+`bottom` рисуются под окнами, `top` и `overlay` — над; exclusive-зоны
+уменьшают рабочую область (панель Rocksy на 36 px даёт usable `1280×684`).
 
-## Release signatures
+## Сборка
 
-Releases up to version 0.1.4 are signed with [6EBC43B1](http://keys.gnupg.net/pks/lookup?op=vindex&fingerprint=on&search=0x37C445296EBC43B1). Releases from 0.1.5 onwards are signed with
-[E88F5E48](https://keys.openpgp.org/search?q=34FF9526CFEF0E97A340E2E40FDE7BE0E88F5E48)
-All releases are published on [GitHub](https://github.com/cage-kiosk/cage/releases).
+Зависимости: `wayland`, `wlroots0.20`, `xkbcommon`, `libinput`, `meson`,
+`ninja`, `scdoc` (опционально).
 
-## Building and running Cage
-
-You can build Cage with the [meson](https://mesonbuild.com/) build system. It
-requires wayland, wlroots, and xkbcommon to be installed. Optionally, install
-scdoc for manual pages. Cage is currently based on branch 0.20 of wlroots.
-
-Simply execute the following steps to build Cage:
-
-```
-$ meson setup build
-$ meson compile -C build
+```sh
+meson setup build
+ninja -C build
 ```
 
-By default, this builds a debug build. To build a release build, use `meson
-setup build --buildtype=release`.
+В Arch-пакете wlroots 0.20 нет сгенерированных заголовков протокола
+layer-shell, поэтому `wlr-layer-shell-unstable-v1-protocol.h` лежит в корне
+репозитория и обязателен для сборки. Не удалять.
 
-Cage comes with compile-time support for XWayland. To enable this, make sure
-that your version of wlroots is compiled with this option. Note that you'll
-need to have the XWayland binary installed on your system for this to work.
+## Запуск
 
-You can run Cage by running `./build/cage APPLICATION`. If you run it from
-within an existing X11 or Wayland session, it will open in a virtual output as
-a window in your existing session. If you run it at a TTY, it'll run with the
-KMS+DRM backend. In debug mode (default build type with Meson), press
-<kbd>Alt</kbd>+<kbd>Esc</kbd> to quit. For more configuration options, see
-[Configuration](https://github.com/cage-kiosk/cage/wiki/Configuration).
+```sh
+# из TTY (KMS/DRM), с раскладкой us,ru и замедлением мыши -0.5:
+~/bin/oksy
 
-Cage is based on the annotated source of tinywl and rootston.
+# или напрямую:
+XKB_DEFAULT_LAYOUT=us,ru \
+XKB_DEFAULT_OPTIONS=grp:caps_toggle,caps:shift \
+./build/oxide -s -a -0.5
+```
 
-## Bugs
+`oksy` — обёртка, аналог `ksy`: `-s` разрешает переключение VT, `-a -0.5`
+замедляет указатель, `-A flat` включает линейный профиль.
+`OXIDE_ACCEL`, `OXIDE_PROFILE`, `OXIDE_BIN` переопределяют параметры.
 
-For any bug, please [create an
-issue](https://github.com/cage-kiosk/cage/issues/new) on
-[GitHub](https://github.com/cage-kiosk/cage).
+После старта композитор читает `~/.config/oxide/autostart` (по одной
+команде `sh -c` на строку) и запускает команды отдельными сессиями.
+Пример:
 
-## License
+```sh
+systemctl --user import-environment WAYLAND_DISPLAY
+systemctl --user start driftshell-clipd
+$HOME/bin/rocksy reload
+command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
+```
 
-Please see
-[LICENSE](https://github.com/cage-kiosk/cage/blob/master/LICENSE) on
-[GitHub](https://github.com/cage-kiosk/cage).
+## Горячие клавиши
 
-Copyright © 2018-2020 Jente Hidskes <dev@hjdskes.nl>
+| Клавиши | Действие |
+|---|---|
+| `Super+Return` | терминал (`OXIDE_TERMINAL`, иначе kitty) |
+| `Super+T` / `Shift+T` / `Alt+T` | kitty / alacritty / foot |
+| `Super+Q` / `Super+Shift+Q` | закрыть окно / выйти из oxide |
+| `Super+D` | лаунчер Rocksy |
+| `Super+V` / `Super+A` | буфер обмена / AI-панель |
+| `Super+Space`, `Super+F` | режим фокуса (ядро на всю область) |
+| `Super+Tab`, `Super+J` / `K`, стрелки | следующее / предыдущее окно |
+| `Alt+Tab` | то же кольцо |
+| `Super+Shift+S/C/R` | скриншот / пипетка / запись |
+| `Super+L` | swaylock |
+| `Super+Shift+G` / `Ctrl+G` | очистить / сменить цвет рисования |
+| медиа-клавиши | громкость, mute |
+
+Колесо мыши с зажатым `Super` вращает кольцо; клик по миниатюре делает её
+ядром, клик по ядру передаётся приложению. `Caps` переключает XKB-группу
+(`us`/`ru`).
+
+## IPC
+
+Сокет: `$XDG_RUNTIME_DIR/oxide-<WAYLAND_DISPLAY>.sock` (переопределяется
+`OXIDE_SOCKET`). Клиент — тот же бинарь:
+
+```sh
+oxide msg state                      # {"State":{layout_short,mode,windows[...]}}
+oxide msg subscribe --json           # снапшот сразу + событие на каждое изменение
+oxide msg focus --json               # сфокусированное окно
+oxide msg focus --id 3               # сфокусировать окно по id
+oxide msg layout                     # короткий код раскладки: us, ru
+oxide msg action switch-layout next  # переключить XKB-группу
+oxide msg action cycle               # следующее окно
+oxide msg action focus-mode          # toggle режима фокуса
+oxide msg action close-window
+oxide msg action quit
+```
+
+Формат совместим с `driftwm msg`, чтобы одни и те же хелперы Rocksy
+работали в обеих сессиях. `~/.local/bin/wm-msg` выбирает oxide, если найден
+его сокет, иначе driftwm. `driftshell-state` и переключение раскладки в
+`roksi/shell.qml` уже используют `wm-msg`.
+
+В `state` у окон есть `id`, `app_id`, `title`, `is_focused`;
+`layout_short` — строго `us`/`ru` для отображения в панели.
+
+## Особенности и ограничения
+
+- Multi-output: раскладка «Орбиты» считается для общего output-layout;
+  панельные exclusive-зоны уменьшают usable area.
+- Fullscreen-клиенты (например, `foot -F`, видео) занимают весь output,
+  оставаясь под слоем `top` — панель видна поверх.
+- Клиентские CSD (foot с `csd.preferred=client`) рисуются как есть и могут
+  выступать над геометрией ядра; для терминалов лучше
+  `csd.preferred=none`.
+- XWayland поддерживается так же, как в cage (`-x` отключает).
+
+## Файлы
+
+- `orbit.c` — модель «Орбита», анимация, z-порядок, режим фокуса;
+- `layer.c` — layer-shell, usable area, фокус панелей;
+- `ipc.c` — `oxide msg`, подписка и снапшоты;
+- `seat.c` — бинды, XKB-раскладка, указатель;
+- `view.c`, `xdg_shell.c`, `xwayland.c` — окна и метаданные.
+
+Лицензия — см. [LICENSE](LICENSE). Проект вырос из Cage © Jente Hidskes.

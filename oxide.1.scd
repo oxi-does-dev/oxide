@@ -10,9 +10,38 @@ oxide - a Wayland kiosk compositor
 
 # DESCRIPTION
 
-Oxide runs a single, maximized application. Oxide can run multiple applications,
-but only a single one is visible at any point in time. User interaction and
-activities outside the scope of the running application are prevented.
+Oxide is a Wayland compositor built on cage with the *Orbit* window model:
+the focused window sits in the centre (the core), while all other windows are
+shown as live miniatures on an ellipse around it. Changing focus rotates the
+ring: the front miniature flies into the core and the previous core joins the
+tail of the ring.
+
+Layer-shell panels are supported: background and bottom layers render below
+the windows, top and overlay above; exclusive zones shrink the usable area.
+
+# WINDOW MODEL
+
+*Super+F* or *Super+Space* toggles focus mode, where the core fills the whole
+usable area. *Super+Tab*, *Super+J/K*, the arrow keys and *Alt+Tab* cycle the
+ring. Clicking a miniature focuses it; clicking the core is passed to the
+application. Scrolling with *Super* held rotates the ring.
+
+# IPC
+
+The client speaks to the running compositor through
+*$XDG_RUNTIME_DIR/oxide-$WAYLAND_DISPLAY.sock*:
+
+```
+oxide msg state
+oxide msg subscribe --json
+oxide msg focus --json | --id N
+oxide msg layout
+oxide msg action switch-layout next|prev
+oxide msg action cycle|focus-mode|close-window|quit
+```
+
+The JSON envelope matches *driftwm msg* so the same shell helpers work with
+both compositors.
 
 # OPTIONS
 
@@ -55,6 +84,16 @@ _DISPLAY_
 _WAYLAND_DISPLAY_
 	Specifies the name of the Wayland display that Oxide is running on.
 
+_OXIDE_SOCKET_
+	Overrides the IPC socket path.
+
+_OXIDE_TERMINAL_
+	Terminal spawned by *Super+Return* (default: *kitty*).
+
+_XDG_CONFIG_HOME_
+	Directory containing the *oxide/autostart* file, read once after the
+	compositor and its IPC socket are up. One shell command per line.
+
 _XCURSOR_PATH_
 	Directory where cursors are located.
 
@@ -74,8 +113,8 @@ _XKB_DEFAULT_VARIANT_, _XKB_DEFAULT_OPTIONS_
 
 # BUGS
 
-Report bugs at https://github.com/oxide-kiosk/oxide
+Report bugs to the maintainer of this Oxide fork.
 
 # AUTHORS
 
-Jente Hidskes <dev@hjdskes.nl>
+Jente Hidskes <dev@hjdskes.nl> (Cage). Oxide fork: local project.
