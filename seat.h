@@ -31,6 +31,11 @@ struct ox_seat {
 	struct wl_listener cursor_axis;
 	struct wl_listener cursor_frame;
 
+	/* Last known modifier state, for axis-driven ring rotation. */
+	uint32_t modifiers;
+	/* A press on a ring miniature is swallowed, and so is its release. */
+	bool swallow_button;
+
 	int32_t touch_id;
 	double touch_lx;
 	double touch_ly;

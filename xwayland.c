@@ -97,6 +97,14 @@ maximize(struct ox_view *view, int output_width, int output_height)
 }
 
 static void
+resize(struct ox_view *view, int width, int height)
+{
+	struct ox_xwayland_view *xwayland_view = xwayland_view_from_view(view);
+	wlr_xwayland_surface_set_maximized(xwayland_view->xwayland_surface, false, false);
+	wlr_xwayland_surface_configure(xwayland_view->xwayland_surface, view->lx, view->ly, width, height);
+}
+
+static void
 destroy(struct ox_view *view)
 {
 	struct ox_xwayland_view *xwayland_view = xwayland_view_from_view(view);
@@ -176,6 +184,7 @@ static const struct ox_view_impl xwayland_view_impl = {
 	.is_transient_for = is_transient_for,
 	.activate = activate,
 	.maximize = maximize,
+	.resize = resize,
 	.destroy = destroy,
 	.close = close,
 };

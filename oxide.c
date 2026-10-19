@@ -57,6 +57,7 @@
 #endif
 
 #include "idle_inhibit_v1.h"
+#include "orbit.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -460,6 +461,9 @@ main(int argc, char *argv[])
 
 	server.scene_output_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
 
+	/* The orbital window model owns the window scene tree. */
+	orbit_init(&server);
+
 	struct wlr_compositor *compositor = wlr_compositor_create(server.wl_display, 6, server.renderer);
 	if (!compositor) {
 		wlr_log(WLR_ERROR, "Unable to create the wlroots compositor");
@@ -760,6 +764,7 @@ end:
 	if (sigchld_source) {
 		wl_event_source_remove(sigchld_source);
 	}
+	orbit_destroy(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here
 	   with a proper wl_display. */

@@ -30,6 +30,19 @@ struct ox_view {
 	/* The view has a position in layout coordinates. */
 	int lx, ly;
 
+	/* Orbit animation state; positions are window centres in layout
+	 * coordinates. */
+	double anim_x, anim_y;
+	double anim_scale, anim_opacity;
+	double tgt_x, tgt_y;
+	double tgt_scale, tgt_opacity;
+	double anim_angle, tgt_angle;
+	bool in_ring;
+	bool on_stage;
+	int conf_w, conf_h;
+	bool conf_max;
+	struct wl_listener surface_commit;
+
 	enum ox_view_type type;
 	const struct ox_view_impl *impl;
 
@@ -45,6 +58,7 @@ struct ox_view_impl {
 	bool (*is_transient_for)(struct ox_view *child, struct ox_view *parent);
 	void (*activate)(struct ox_view *view, bool activate);
 	void (*maximize)(struct ox_view *view, int output_width, int output_height);
+	void (*resize)(struct ox_view *view, int width, int height);
 	void (*close)(struct ox_view *view);
 	void (*destroy)(struct ox_view *view);
 };
@@ -52,7 +66,10 @@ struct ox_view_impl {
 char *view_get_title(struct ox_view *view);
 bool view_is_primary(struct ox_view *view);
 bool view_is_transient_for(struct ox_view *child, struct ox_view *parent);
+bool view_is_managed(struct ox_view *view);
 void view_activate(struct ox_view *view, bool activate);
+void view_resize(struct ox_view *view, int width, int height);
+void view_set_core(struct ox_view *view, int x, int y, int width, int height, bool maximized);
 void view_position(struct ox_view *view);
 void view_position_all(struct ox_server *server);
 void view_unmap(struct ox_view *view);

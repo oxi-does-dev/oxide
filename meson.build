@@ -94,8 +94,10 @@ endif
 oxide_sources = [
   'oxide.c',
   'idle_inhibit_v1.c',
+  'orbit.c',
   'output.c',
   'seat.c',
+  'util.c',
   'view.c',
   'xdg_shell.c',
   configure_file(input: 'config.h.in',

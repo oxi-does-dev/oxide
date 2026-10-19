@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <linux/input-event-codes.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-server-core.h>
@@ -37,9 +38,11 @@
 #include <wlr/xwayland.h>
 #endif
 
+#include "orbit.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
+#include "util.h"
 #include "view.h"
 #if OXIDE_HAS_XWAYLAND
 #include "xwayland.h"
@@ -85,7 +88,9 @@ desktop_view_at(struct ox_server *server, double lx, double ly, struct wlr_surfa
 		node = &node->parent->node;
 	}
 
-	assert(node != NULL);
+	if (node == NULL) {
+		return NULL;
+	}
 	return node->data;
 }
 
@@ -106,7 +111,7 @@ press_cursor_button(struct ox_seat *seat, struct wlr_input_device *device, uint3
 
 		/* Focus that client if the button was pressed and
 		   it has no open dialogs. */
-		if (view && !view_is_transient_for(current, view)) {
+		if (view && (current == NULL || !view_is_transient_for(current, view))) {
 			seat_set_focus(seat, view);
 		}
 	}
@@ -269,14 +274,135 @@ handle_virtual_pointer(struct wl_listener *listener, void *data)
 static void
 handle_modifier_event(struct wlr_keyboard *keyboard, struct ox_seat *seat)
 {
+	seat->modifiers = wlr_keyboard_get_modifiers(keyboard);
 	wlr_seat_set_keyboard(seat->seat, keyboard);
 	wlr_seat_keyboard_notify_modifiers(seat->seat, &keyboard->modifiers);
 
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
 
+static const char *
+terminal_cmd(void)
+{
+	const char *terminal = getenv("OXIDE_TERMINAL");
+	return (terminal != NULL && *terminal != '\0') ? terminal : "kitty";
+}
+
 static bool
-handle_keybinding(struct ox_server *server, xkb_keysym_t sym)
+handle_media_keybinding(struct ox_server *server, xkb_keysym_t sym)
+{
+	(void) server;
+
+	switch (sym) {
+	case XKB_KEY_XF86AudioRaiseVolume:
+		ox_spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+");
+		return true;
+	case XKB_KEY_XF86AudioLowerVolume:
+		ox_spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-");
+		return true;
+	case XKB_KEY_XF86AudioMute:
+		ox_spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Super-based actions, mirroring the driftwm bindings the user is used to
+ * (see ~/.config/driftwm/config.toml). */
+static bool
+handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers)
+{
+	bool shift = (modifiers & WLR_MODIFIER_SHIFT) != 0;
+	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
+	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
+
+	switch (sym) {
+	case XKB_KEY_Return:
+	case XKB_KEY_KP_Enter:
+		ox_spawn(terminal_cmd());
+		return true;
+	case XKB_KEY_t:
+		if (alt) {
+			ox_spawn("foot");
+		} else if (shift) {
+			ox_spawn("alacritty");
+		} else {
+			ox_spawn("kitty");
+		}
+		return true;
+	case XKB_KEY_q:
+		if (shift) {
+			server_terminate(server);
+		} else if (server->focused != NULL) {
+			server->focused->impl->close(server->focused);
+		}
+		return true;
+	case XKB_KEY_d:
+		ox_signal("launcher");
+		return true;
+	case XKB_KEY_v:
+		ox_signal("clipboard");
+		return true;
+	case XKB_KEY_a:
+		if (!shift) {
+			ox_signal("ai");
+			return true;
+		}
+		return false;
+	case XKB_KEY_space:
+	case XKB_KEY_f:
+	case XKB_KEY_m:
+	case XKB_KEY_x:
+		orbit_toggle_focus_mode(server);
+		return true;
+	case XKB_KEY_s:
+		if (shift) {
+			ox_spawn_home(".local/bin/driftshell-shot", NULL);
+			return true;
+		}
+		return false;
+	case XKB_KEY_c:
+		if (shift) {
+			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
+			return true;
+		}
+		return false;
+	case XKB_KEY_r:
+		if (shift) {
+			ox_spawn_home(".local/bin/driftshell-record", NULL);
+			return true;
+		}
+		return false;
+	case XKB_KEY_g:
+		if (shift) {
+			ox_signal("drawclear");
+			return true;
+		}
+		if (ctrl) {
+			ox_signal("drawcolor");
+			return true;
+		}
+		return false;
+	case XKB_KEY_l:
+		ox_spawn("swaylock -f -c 0a0f0f --grace-sec 2 -K");
+		return true;
+	case XKB_KEY_Left:
+	case XKB_KEY_k:
+		orbit_cycle(server, -1);
+		return true;
+	case XKB_KEY_Right:
+	case XKB_KEY_j:
+	case XKB_KEY_Tab:
+		orbit_cycle(server, shift ? -1 : 1);
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool
+handle_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers)
 {
 #ifdef DEBUG
 	if (sym == XKB_KEY_Escape) {
@@ -284,6 +410,16 @@ handle_keybinding(struct ox_server *server, xkb_keysym_t sym)
 		return true;
 	}
 #endif
+	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
+		return handle_logo_keybinding(server, sym, modifiers);
+	}
+
+	/* Alt+Tab cycles the ring, like in driftwm. */
+	if ((modifiers & WLR_MODIFIER_ALT) != 0 && sym == XKB_KEY_Tab) {
+		orbit_cycle(server, (modifiers & WLR_MODIFIER_SHIFT) ? -1 : 1);
+		return true;
+	}
+
 	if (server->allow_vt_switch && sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
 		if (wlr_backend_is_multi(server->backend)) {
 			if (server->session) {
@@ -291,11 +427,14 @@ handle_keybinding(struct ox_server *server, xkb_keysym_t sym)
 				wlr_session_change_vt(server->session, vt);
 			}
 		}
-	} else {
-		return false;
+		wlr_idle_notifier_v1_notify_activity(server->idle, server->seat->seat);
+		return true;
 	}
-	wlr_idle_notifier_v1_notify_activity(server->idle, server->seat->seat);
-	return true;
+
+	if (modifiers == 0) {
+		return handle_media_keybinding(server, sym);
+	}
+	return false;
 }
 
 static void
@@ -311,12 +450,11 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 
 	bool handled = false;
 	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard);
-	if ((modifiers & WLR_MODIFIER_ALT) && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		/* If Alt is held down and this button was pressed, we
-		 * attempt to process it as a compositor
-		 * keybinding. */
+	seat->modifiers = modifiers;
+
+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < nsyms; i++) {
-			handled = handle_keybinding(seat->server, syms[i]);
+			handled = handle_keybinding(seat->server, syms[i], modifiers) || handled;
 		}
 	}
 
@@ -645,6 +783,33 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 {
 	struct ox_seat *seat = wl_container_of(listener, seat, cursor_axis);
 	struct wlr_pointer_axis_event *event = data;
+	struct ox_server *server = seat->server;
+
+	/* Rotating the ring: Super + scroll, or a horizontal two-finger
+	 * swipe on the touchpad. */
+	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
+	if (!rotate && event->source == WL_POINTER_AXIS_SOURCE_FINGER &&
+	    event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+		rotate = true;
+	}
+
+	if (rotate) {
+		double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
+		server->axis_accum += event->delta;
+		while (server->axis_accum >= threshold) {
+			server->axis_accum -= threshold;
+			orbit_cycle(server, 1);
+		}
+		while (server->axis_accum <= -threshold) {
+			server->axis_accum += threshold;
+			orbit_cycle(server, -1);
+		}
+		if (fabs(server->axis_accum) > 4.0 * threshold) {
+			server->axis_accum = 0.0;
+		}
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
+	}
 
 	wlr_seat_pointer_notify_axis(seat->seat, event->time_msec, event->orientation, event->delta,
 				     event->delta_discrete, event->source, event->relative_direction);
@@ -656,11 +821,33 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 {
 	struct ox_seat *seat = wl_container_of(listener, seat, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+	struct ox_server *server = seat->server;
+
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		double sx, sy;
+		struct wlr_surface *surface = NULL;
+		struct ox_view *view =
+			desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+		if (view != NULL && view != server->focused) {
+			/* A click on a ring miniature promotes it into the core
+			 * instead of being forwarded to the application. */
+			seat_set_focus(seat, view);
+			seat->swallow_button = true;
+			wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+			return;
+		}
+	}
+
+	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && seat->swallow_button) {
+		seat->swallow_button = false;
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
+	}
 
 	wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button, event->state);
 	press_cursor_button(seat, &event->pointer->base, event->time_msec, event->button, event->state, seat->cursor->x,
 			    seat->cursor->y);
-	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
+	wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 }
 
 static void
@@ -981,12 +1168,7 @@ seat_set_focus(struct ox_seat *seat, struct ox_view *view)
 		view_activate(prev_view, false);
 	}
 
-	/* Move the view to the front, but only if it isn't a
-	   fullscreen view. */
-	if (!view_is_primary(view)) {
-		wl_list_remove(&view->link);
-		wl_list_insert(&server->views, &view->link);
-	}
+	orbit_focus(server, view);
 
 	view_activate(view, true);
 	char *title = view_get_title(view);

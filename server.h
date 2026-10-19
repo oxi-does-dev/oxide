@@ -11,6 +11,7 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/util/box.h>
 #include <wlr/util/log.h>
 
 #if OXIDE_HAS_XWAYLAND
@@ -22,9 +23,22 @@ enum ox_multi_output_mode {
 	OXIDE_MULTI_OUTPUT_MODE_LAST,
 };
 
+struct ox_view;
+
 struct ox_server {
 	struct wl_display *wl_display;
+	/* Head is the focused view, the rest follow the ring order. */
 	struct wl_list views;
+
+	/* Orbit window model (see orbit.c). */
+	struct wlr_scene_tree *window_tree;
+	struct ox_view *focused;
+	bool focus_mode;
+	struct wl_event_source *orbit_timer;
+	double axis_accum;
+	struct wlr_box usable_box;
+	struct wlr_box core_box;
+
 	struct wlr_backend *backend;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;

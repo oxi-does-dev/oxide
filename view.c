@@ -17,6 +17,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 
+#include "orbit.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -47,74 +48,89 @@ view_is_transient_for(struct ox_view *child, struct ox_view *parent)
 	return child->impl->is_transient_for(child, parent);
 }
 
+bool
+view_is_managed(struct ox_view *view)
+{
+#if OXIDE_HAS_XWAYLAND
+	if (view->type == OXIDE_XWAYLAND_VIEW) {
+		return xwayland_view_should_manage(view);
+	}
+#endif
+	return true;
+}
+
 void
 view_activate(struct ox_view *view, bool activate)
 {
 	view->impl->activate(view, activate);
-	wlr_foreign_toplevel_handle_v1_set_activated(view->foreign_toplevel_handle, activate);
+	if (view->foreign_toplevel_handle != NULL) {
+		wlr_foreign_toplevel_handle_v1_set_activated(view->foreign_toplevel_handle, activate);
+	}
 }
 
-static bool
-view_extends_output_layout(struct ox_view *view, struct wlr_box *layout_box)
+void
+view_resize(struct ox_view *view, int width, int height)
 {
-	int width, height;
-	view->impl->get_geometry(view, &width, &height);
-
-	return (layout_box->height < height || layout_box->width < width);
+	if (view->impl->resize != NULL) {
+		view->impl->resize(view, width, height);
+	} else {
+		view->impl->maximize(view, width, height);
+	}
 }
 
-static void
-view_maximize(struct ox_view *view, struct wlr_box *layout_box)
+/* Configure the view to a rectangle.  The orbit model sizes every managed
+ * window to the core box; miniatures on the ring are scaled at the scene
+ * level rather than reconfigured.  Repeated identical configures are
+ * suppressed, so this is cheap to call from the layout code. */
+void
+view_set_core(struct ox_view *view, int x, int y, int width, int height, bool maximized)
 {
-	view->lx = layout_box->x;
-	view->ly = layout_box->y;
-
-	if (view->scene_tree) {
-		wlr_scene_node_set_position(&view->scene_tree->node, view->lx, view->ly);
+	if (width <= 0 || height <= 0) {
+		return;
 	}
 
-	view->impl->maximize(view, layout_box->width, layout_box->height);
-}
+	view->lx = x;
+	view->ly = y;
 
-static void
-view_center(struct ox_view *view, struct wlr_box *layout_box)
-{
-	int width, height;
-	view->impl->get_geometry(view, &width, &height);
+	if (view->conf_w == width && view->conf_h == height && view->conf_max == maximized) {
+		return;
+	}
 
-	view->lx = (layout_box->width - width) / 2;
-	view->ly = (layout_box->height - height) / 2;
+	view->conf_w = width;
+	view->conf_h = height;
+	view->conf_max = maximized;
 
-	if (view->scene_tree) {
-		wlr_scene_node_set_position(&view->scene_tree->node, view->lx, view->ly);
+	if (maximized) {
+		view->impl->maximize(view, width, height);
+	} else {
+		view_resize(view, width, height);
 	}
 }
 
 void
 view_position(struct ox_view *view)
 {
-	struct wlr_box layout_box;
-	wlr_output_layout_get_box(view->server->output_layout, NULL, &layout_box);
-
-	if (view_is_primary(view) || view_extends_output_layout(view, &layout_box)) {
-		view_maximize(view, &layout_box);
-	} else {
-		view_center(view, &layout_box);
-	}
+	orbit_place_view(view);
 }
 
 void
 view_position_all(struct ox_server *server)
 {
-	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
-		view_position(view);
-	}
+	orbit_arrange(server);
+}
+
+static void
+handle_view_surface_commit(struct wl_listener *listener, void *data)
+{
+	struct ox_view *view = wl_container_of(listener, view, surface_commit);
+	orbit_view_commit(view);
 }
 
 void
 view_unmap(struct ox_view *view)
 {
+	struct ox_server *server = view->server;
+
 	wl_list_remove(&view->link);
 
 	wl_list_remove(&view->request_activate.link);
@@ -122,10 +138,25 @@ view_unmap(struct ox_view *view)
 	wlr_foreign_toplevel_handle_v1_destroy(view->foreign_toplevel_handle);
 	view->foreign_toplevel_handle = NULL;
 
-	wlr_scene_node_destroy(&view->scene_tree->node);
+	if (view->wlr_surface != NULL) {
+		wl_list_remove(&view->surface_commit.link);
+		view->wlr_surface->data = NULL;
+		view->wlr_surface = NULL;
+	}
 
-	view->wlr_surface->data = NULL;
-	view->wlr_surface = NULL;
+	if (view->scene_tree != NULL) {
+		wlr_scene_node_destroy(&view->scene_tree->node);
+		view->scene_tree = NULL;
+	}
+
+	view->on_stage = false;
+	view->in_ring = false;
+
+	if (server->focused == view) {
+		server->focused = NULL;
+	}
+
+	orbit_arrange(server);
 }
 
 void
@@ -133,8 +164,9 @@ handle_surface_request_activate(struct wl_listener *listener, void *data)
 {
 	struct ox_view *view = wl_container_of(listener, view, request_activate);
 
-	wlr_scene_node_raise_to_top(&view->scene_tree->node);
-	seat_set_focus(view->server->seat, view);
+	if (view_is_managed(view)) {
+		seat_set_focus(view->server->seat, view);
+	}
 }
 
 void
@@ -147,35 +179,45 @@ handle_surface_request_close(struct wl_listener *listener, void *data)
 void
 view_map(struct ox_view *view, struct wlr_surface *surface)
 {
-	view->scene_tree = wlr_scene_subsurface_tree_create(&view->server->scene->tree, surface);
-	if (!view->scene_tree)
+	struct ox_server *server = view->server;
+	struct wlr_scene_tree *parent = server->window_tree != NULL ? server->window_tree : &server->scene->tree;
+
+	view->scene_tree = wlr_scene_subsurface_tree_create(parent, surface);
+	if (!view->scene_tree) {
 		goto fail;
+	}
 	view->scene_tree->node.data = view;
 
 	view->wlr_surface = surface;
 	surface->data = view;
 
+	view->surface_commit.notify = handle_view_surface_commit;
+	wl_signal_add(&surface->events.commit, &view->surface_commit);
+
 #if OXIDE_HAS_XWAYLAND
 	/* We shouldn't position override-redirect windows. They set
 	   their own (x,y) coordinates in handle_wayland_surface_map. */
-	if (view->type != OXIDE_XWAYLAND_VIEW || xwayland_view_should_manage(view))
+	if (view->type == OXIDE_XWAYLAND_VIEW && !xwayland_view_should_manage(view)) {
+		wlr_scene_node_set_position(&view->scene_tree->node, view->lx, view->ly);
+	} else
 #endif
 	{
-		view_position(view);
+		orbit_view_mapped(view);
 	}
 
-	wl_list_insert(&view->server->views, &view->link);
+	wl_list_insert(&server->views, &view->link);
 
-	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(view->server->foreign_toplevel_manager);
-	if (!view->foreign_toplevel_handle)
+	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(server->foreign_toplevel_manager);
+	if (!view->foreign_toplevel_handle) {
 		goto fail;
+	}
 
 	view->request_activate.notify = handle_surface_request_activate;
 	wl_signal_add(&view->foreign_toplevel_handle->events.request_activate, &view->request_activate);
 	view->request_close.notify = handle_surface_request_close;
 	wl_signal_add(&view->foreign_toplevel_handle->events.request_close, &view->request_close);
 
-	seat_set_focus(view->server->seat, view);
+	seat_set_focus(server->seat, view);
 	return;
 
 fail:
@@ -193,12 +235,21 @@ view_destroy(struct ox_view *view)
 
 	view->impl->destroy(view);
 
-	/* If there is a previous view in the list, focus that. */
-	bool empty = wl_list_empty(&server->views);
-	if (!empty) {
-		struct ox_view *prev = wl_container_of(server->views.next, prev, link);
-		seat_set_focus(server->seat, prev);
+	/* Focus the most recent remaining view (the ring will rotate on its
+	 * own once the layout is recomputed). */
+	if (server->focused == view) {
+		server->focused = NULL;
 	}
+
+	struct ox_view *candidate;
+	wl_list_for_each (candidate, &server->views, link) {
+		if (view_is_managed(candidate)) {
+			seat_set_focus(server->seat, candidate);
+			break;
+		}
+	}
+
+	orbit_arrange(server);
 }
 
 void

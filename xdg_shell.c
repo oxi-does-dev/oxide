@@ -178,6 +178,14 @@ maximize(struct ox_view *view, int output_width, int output_height)
 }
 
 static void
+resize(struct ox_view *view, int width, int height)
+{
+	struct ox_xdg_shell_view *xdg_shell_view = xdg_shell_view_from_view(view);
+	wlr_xdg_toplevel_set_maximized(xdg_shell_view->xdg_toplevel, false);
+	wlr_xdg_toplevel_set_size(xdg_shell_view->xdg_toplevel, width, height);
+}
+
+static void
 destroy(struct ox_view *view)
 {
 	struct ox_xdg_shell_view *xdg_shell_view = xdg_shell_view_from_view(view);
@@ -296,6 +304,7 @@ static const struct ox_view_impl xdg_shell_view_impl = {
 	.is_transient_for = is_transient_for,
 	.activate = activate,
 	.maximize = maximize,
+	.resize = resize,
 	.destroy = destroy,
 	.close = close,
 };
