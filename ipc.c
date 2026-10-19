@@ -284,7 +284,7 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 	buf_puts(b, "{\"State\":{\"layout_short\":");
 	buf_json_string(b, layout);
 	buf_puts(b, ",\"mode\":\"");
-	buf_puts(b, server->focus_mode ? "focus" : "orbit");
+	buf_puts(b, server->tile_mode ? "tile" : (server->focus_mode ? "focus" : "orbit"));
 	buf_puts(b, "\",\"windows\":[");
 
 	bool first = true;
@@ -308,6 +308,8 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		buf_json_string(b, title != NULL ? title : "");
 		buf_puts(b, ",\"is_focused\":");
 		buf_puts(b, view == server->focused ? "true" : "false");
+		buf_puts(b, ",\"floating\":");
+		buf_puts(b, view->floating ? "true" : "false");
 		buf_putc(b, '}');
 
 		free(title);
@@ -507,12 +509,32 @@ handle_command(struct ipc_client *client, char *line)
 			const char *mode = argc > 2 ? argv[2] : "toggle";
 			if (strcmp(mode, "on") == 0) {
 				server->focus_mode = true;
+				server->tile_mode = false;
 			} else if (strcmp(mode, "off") == 0) {
 				server->focus_mode = false;
 			} else {
 				server->focus_mode = !server->focus_mode;
+				if (server->focus_mode) {
+					server->tile_mode = false;
+				}
 			}
 			orbit_arrange(server);
+			ok = true;
+		} else if (strcmp(action, "tile-mode") == 0) {
+			const char *mode = argc > 2 ? argv[2] : "toggle";
+			if (strcmp(mode, "on") == 0) {
+				server->tile_mode = true;
+				server->focus_mode = false;
+				orbit_arrange(server);
+			} else if (strcmp(mode, "off") == 0) {
+				server->tile_mode = false;
+				orbit_arrange(server);
+			} else {
+				orbit_toggle_tile_mode(server);
+			}
+			ok = true;
+		} else if (strcmp(action, "float-toggle") == 0) {
+			orbit_toggle_floating(server);
 			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);

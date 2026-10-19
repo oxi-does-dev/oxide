@@ -36,6 +36,7 @@
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/util/edges.h>
 #include <wlr/util/log.h>
 #if OXIDE_HAS_XWAYLAND
 #include <wlr/xwayland.h>
@@ -539,6 +540,10 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
 	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
 
+	/* With Shift held xkbcommon reports the shifted keysym ("T"), while
+	 * the bindings below are written for the base keys ("t"). */
+	sym = xkb_keysym_to_lower(sym);
+
 	switch (sym) {
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
@@ -573,10 +578,26 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 		}
 		return false;
 	case XKB_KEY_space:
-	case XKB_KEY_f:
-	case XKB_KEY_m:
 	case XKB_KEY_x:
-		orbit_toggle_focus_mode(server);
+		if (shift && sym == XKB_KEY_space) {
+			orbit_toggle_tile_mode(server);
+		} else {
+			orbit_toggle_focus_mode(server);
+		}
+		return true;
+	case XKB_KEY_f:
+		if (shift) {
+			orbit_toggle_tile_mode(server);
+		} else {
+			orbit_toggle_focus_mode(server);
+		}
+		return true;
+	case XKB_KEY_m:
+		if (shift) {
+			orbit_toggle_floating(server);
+		} else {
+			orbit_toggle_focus_mode(server);
+		}
 		return true;
 	case XKB_KEY_s:
 		if (shift) {
@@ -626,12 +647,6 @@ handle_logo_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modi
 static bool
 handle_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers)
 {
-#ifdef DEBUG
-	if (sym == XKB_KEY_Escape) {
-		server_terminate(server);
-		return true;
-	}
-#endif
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
 		return handle_logo_keybinding(server, sym, modifiers);
 	}
@@ -653,7 +668,7 @@ handle_keybinding(struct ox_server *server, xkb_keysym_t sym, uint32_t modifiers
 		return true;
 	}
 
-	if (modifiers == 0) {
+	if ((modifiers & (WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) == 0) {
 		return handle_media_keybinding(server, sym);
 	}
 	return false;
@@ -1048,6 +1063,126 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
 
+#define OX_GRAB_MIN_W 160
+#define OX_GRAB_MIN_H 100
+
+static void
+seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
+{
+	struct ox_server *server = seat->server;
+	if (view == NULL || view->scene_tree == NULL || !view_is_managed(view)) {
+		return;
+	}
+
+	if (view != server->focused) {
+		seat_set_focus(seat, view);
+	}
+
+	int w = view->conf_w > 0 ? view->conf_w : server->core_box.width;
+	int h = view->conf_h > 0 ? view->conf_h : server->core_box.height;
+	struct wlr_box box = {
+		.x = (int) lround(view->tgt_x - w / 2.0),
+		.y = (int) lround(view->tgt_y - h / 2.0),
+		.width = w,
+		.height = h,
+	};
+
+	seat->grab_mode = (button == BTN_RIGHT) ? OX_GRAB_RESIZE : OX_GRAB_MOVE;
+	seat->grab_view = view;
+	seat->grab_button = button;
+	seat->grab_x = seat->cursor->x;
+	seat->grab_y = seat->cursor->y;
+	seat->grab_box = box;
+	seat->grab_edges = 0;
+	if (seat->grab_mode == OX_GRAB_RESIZE) {
+		/* Drag the corner nearest to the pointer; the opposite corner
+		 * stays anchored. */
+		bool left = seat->cursor->x < box.x + box.width / 2.0;
+		bool top = seat->cursor->y < box.y + box.height / 2.0;
+		seat->grab_edges = (left ? WLR_EDGE_LEFT : WLR_EDGE_RIGHT) |
+				   (top ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
+	}
+
+	orbit_float_begin(view, box);
+}
+
+static void
+seat_update_grab(struct ox_seat *seat)
+{
+	struct ox_view *view = seat->grab_view;
+	if (view == NULL || view->scene_tree == NULL) {
+		seat->grab_mode = OX_GRAB_NONE;
+		seat->grab_view = NULL;
+		return;
+	}
+
+	double dx = seat->cursor->x - seat->grab_x;
+	double dy = seat->cursor->y - seat->grab_y;
+	struct wlr_box box = seat->grab_box;
+
+	if (seat->grab_mode == OX_GRAB_MOVE) {
+		box.x += (int) lround(dx);
+		box.y += (int) lround(dy);
+	} else {
+		if (seat->grab_edges & WLR_EDGE_LEFT) {
+			box.x += (int) lround(dx);
+			box.width -= (int) lround(dx);
+		} else if (seat->grab_edges & WLR_EDGE_RIGHT) {
+			box.width += (int) lround(dx);
+		}
+		if (seat->grab_edges & WLR_EDGE_TOP) {
+			box.y += (int) lround(dy);
+			box.height -= (int) lround(dy);
+		} else if (seat->grab_edges & WLR_EDGE_BOTTOM) {
+			box.height += (int) lround(dy);
+		}
+		if (box.width < OX_GRAB_MIN_W) {
+			if (seat->grab_edges & WLR_EDGE_LEFT) {
+				box.x -= OX_GRAB_MIN_W - box.width;
+			}
+			box.width = OX_GRAB_MIN_W;
+		}
+		if (box.height < OX_GRAB_MIN_H) {
+			if (seat->grab_edges & WLR_EDGE_TOP) {
+				box.y -= OX_GRAB_MIN_H - box.height;
+			}
+			box.height = OX_GRAB_MIN_H;
+		}
+	}
+
+	if (box.x == view->float_box.x && box.y == view->float_box.y && box.width == view->float_box.width &&
+	    box.height == view->float_box.height) {
+		return;
+	}
+	orbit_float_update(view, box);
+}
+
+static void
+seat_end_grab(struct ox_seat *seat)
+{
+	struct ox_view *view = seat->grab_view;
+	seat->grab_mode = OX_GRAB_NONE;
+	seat->grab_view = NULL;
+	seat->grab_button = 0;
+	seat->grab_edges = 0;
+	if (view != NULL && view->on_stage) {
+		orbit_float_end(view);
+	}
+}
+
+/* The view is going away: forget the grab without touching it. */
+void
+seat_cancel_grab(struct ox_seat *seat, struct ox_view *view)
+{
+	if (seat == NULL || seat->grab_view != view) {
+		return;
+	}
+	seat->grab_mode = OX_GRAB_NONE;
+	seat->grab_view = NULL;
+	seat->grab_button = 0;
+	seat->grab_edges = 0;
+}
+
 static void
 handle_cursor_button(struct wl_listener *listener, void *data)
 {
@@ -1056,6 +1191,30 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 	struct ox_server *server = seat->server;
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		/* Super+left drags a view around, Super+right resizes it. */
+		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && seat->grab_mode == OX_GRAB_NONE &&
+		    (event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
+			double sx, sy;
+			struct wlr_surface *surface = NULL;
+			struct wlr_surface *layer_surface = NULL;
+			struct ox_layer_surface *layer =
+				layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
+			struct ox_view *view = NULL;
+			if (layer == NULL) {
+				view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+			}
+			if (view != NULL && view_is_managed(view)) {
+				seat_begin_grab(seat, view, event->button);
+				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+				return;
+			}
+		}
+
+		if (seat->grab_mode != OX_GRAB_NONE) {
+			/* Ignore other buttons while moving or resizing. */
+			return;
+		}
+
 		double sx, sy;
 		struct wlr_surface *surface = NULL;
 		struct wlr_surface *layer_surface = NULL;
@@ -1073,13 +1232,24 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 				desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
 			if (view != NULL && view != server->focused) {
 				/* A click on a ring miniature promotes it into the core
-				 * instead of being forwarded to the application. */
+				 * instead of being forwarded to the application.  Tiled
+				 * and floating windows get the click as usual. */
 				seat_set_focus(seat, view);
-				seat->swallow_button = true;
-				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-				return;
+				if (!server->tile_mode && !view->floating) {
+					seat->swallow_button = true;
+					wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+					return;
+				}
 			}
 		}
+	}
+
+	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && seat->grab_mode != OX_GRAB_NONE) {
+		if (event->button == seat->grab_button) {
+			seat_end_grab(seat);
+		}
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
 	}
 
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && seat->swallow_button) {
@@ -1098,6 +1268,12 @@ static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
+	if (seat->grab_mode != OX_GRAB_NONE) {
+		seat_update_grab(seat);
+		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
+		return;
+	}
+
 	double sx, sy;
 	struct wlr_seat *wlr_seat = seat->seat;
 	struct wlr_surface *surface = NULL;

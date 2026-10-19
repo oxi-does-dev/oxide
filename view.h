@@ -39,8 +39,13 @@ struct ox_view {
 	double tgt_scale, tgt_opacity;
 	double anim_angle, tgt_angle;
 	bool in_ring;
+	bool want_ring;
 	bool on_stage;
 	bool fullscreen;
+	/* Freely placed by the user (mouse move/resize): the view keeps its
+	 * own box instead of following the orbit ring or the tile grid. */
+	bool floating;
+	struct wlr_box float_box;
 	int conf_w, conf_h;
 	bool conf_max;
 	struct wl_listener surface_commit;

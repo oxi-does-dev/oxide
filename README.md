@@ -11,6 +11,13 @@ Oxide — Wayland-композитор на базе [Cage](https://github.com/c
   ядро уходит в хвост кольца;
 - режим фокуса (`Super+F`) разворачивает ядро на всю рабочую область,
   кольцо растворяется.
+- режим тайлинга (`Super+Shift+F`) раскладывает окна без перекрытий:
+  фокусное окно — мастер-колонка слева (58%), остальные — стопкой справа.
+  Переключение фокуса меняет мастера.
+- окно можно отцепить от раскладки и двигать/масштабировать мышью:
+  `Super+ЛКМ` — перемещение, `Super+ПКМ` — ресайз за ближайший угол.
+  Такое окно остаётся поверх раскладки; `Super+Shift+M` возвращает его
+  обратно.
 
 Панели и прочие клиенты `wlr-layer-shell` поддерживаются: `background` и
 `bottom` рисуются под окнами, `top` и `overlay` — над; exclusive-зоны
@@ -67,6 +74,8 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+D` | лаунчер Rocksy |
 | `Super+V` / `Super+A` | буфер обмена / AI-панель |
 | `Super+Space`, `Super+F` | режим фокуса (ядро на всю область) |
+| `Super+Shift+F`, `Super+Shift+Space` | режим тайлинга (мастер + стек) |
+| `Super+Shift+M` | отцепить/вернуть floating-окно |
 | `Super+Tab`, `Super+J` / `K`, стрелки | следующее / предыдущее окно |
 | `Alt+Tab` | то же кольцо |
 | `Super+Shift+S/C/R` | скриншот / пипетка / запись |
@@ -75,8 +84,9 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | медиа-клавиши | громкость, mute |
 
 Колесо мыши с зажатым `Super` вращает кольцо; клик по миниатюре делает её
-ядром, клик по ядру передаётся приложению. `Caps` переключает XKB-группу
-(`us`/`ru`).
+ядром, клик по ядру передаётся приложению. `Super+ЛКМ` тащит окно,
+`Super+ПКМ` меняет размер. `Caps` переключает XKB-группу (`us`/`ru`).
+`Escape` больше не завершает композитор.
 
 ## IPC
 
@@ -92,6 +102,8 @@ oxide msg layout                     # короткий код раскладк�
 oxide msg action switch-layout next  # переключить XKB-группу
 oxide msg action cycle               # следующее окно
 oxide msg action focus-mode          # toggle режима фокуса
+oxide msg action tile-mode on|off|toggle
+oxide msg action float-toggle        # отцепить/вернуть окно
 oxide msg action close-window
 oxide msg action quit
 ```
@@ -101,8 +113,9 @@ oxide msg action quit
 его сокет, иначе driftwm. `driftshell-state` и переключение раскладки в
 `roksi/shell.qml` уже используют `wm-msg`.
 
-В `state` у окон есть `id`, `app_id`, `title`, `is_focused`;
-`layout_short` — строго `us`/`ru` для отображения в панели.
+В `state` у окон есть `id`, `app_id`, `title`, `is_focused` и
+`floating`; `mode` — `orbit`, `focus` или `tile`; `layout_short` — строго
+`us`/`ru` для отображения в панели.
 
 ## Особенности и ограничения
 

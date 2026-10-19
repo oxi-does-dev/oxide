@@ -49,6 +49,21 @@ void orbit_cycle(struct ox_server *server, int dir);
 /* Toggle between "orbit" (ring visible) and focus (core fills the screen). */
 void orbit_toggle_focus_mode(struct ox_server *server);
 
+/* Toggle the tiling layout (master + stack) on and off. */
+void orbit_toggle_tile_mode(struct ox_server *server);
+
+/* Interactive move/resize: detach a view from the ring or the grid and
+ * keep the given box until it is put back by a later arrange. */
+void orbit_float_begin(struct ox_view *view, struct wlr_box box);
+void orbit_float_update(struct ox_view *view, struct wlr_box box);
+void orbit_float_end(struct ox_view *view);
+
+/* Put the focused view back into the orbit/tile layout (or detach it). */
+void orbit_toggle_floating(struct ox_server *server);
+
+/* True when the view takes part in the current layout (not floating). */
+bool orbit_view_is_tiled(struct ox_view *view);
+
 /* Re-apply the current transform after a surface commit. */
 void orbit_view_commit(struct ox_view *view);
 

@@ -38,6 +38,18 @@ struct ox_seat {
 	/* A press on a ring miniature is swallowed, and so is its release. */
 	bool swallow_button;
 
+	/* Super+drag interactive move/resize of a view. */
+	enum ox_grab_mode {
+		OX_GRAB_NONE,
+		OX_GRAB_MOVE,
+		OX_GRAB_RESIZE,
+	} grab_mode;
+	struct ox_view *grab_view;
+	uint32_t grab_button;
+	double grab_x, grab_y;
+	struct wlr_box grab_box;
+	uint32_t grab_edges;
+
 	int32_t touch_id;
 	double touch_lx;
 	double touch_ly;
@@ -96,6 +108,7 @@ struct ox_seat *seat_create(struct ox_server *server, struct wlr_backend *backen
 void seat_destroy(struct ox_seat *seat);
 struct ox_view *seat_get_focus(struct ox_seat *seat);
 void seat_set_focus(struct ox_seat *seat, struct ox_view *view);
+void seat_cancel_grab(struct ox_seat *seat, struct ox_view *view);
 void seat_center_cursor(struct ox_seat *seat);
 void seat_focus_layer(struct ox_seat *seat, struct wlr_layer_surface_v1 *layer_surface);
 void seat_restore_view_focus(struct ox_seat *seat);

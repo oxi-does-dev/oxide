@@ -43,6 +43,7 @@ struct ox_server {
 	struct wlr_scene_tree *window_tree;
 	struct ox_view *focused;
 	bool focus_mode;
+	bool tile_mode;
 	struct wl_event_source *orbit_timer;
 	double axis_accum;
 	struct wlr_box usable_box;

@@ -36,6 +36,9 @@
 #define ANGLE_SPEED 0.18    /* orbital easing per tick */
 #define TICK_MS 16
 
+#define TILE_GAP 8          /* gaps between tiled views and the usable area */
+#define TILE_MASTER 0.58    /* master column, fraction of the tiled width */
+
 struct orbit_geom {
 	struct wlr_box usable;
 	struct wlr_box full;
@@ -161,7 +164,16 @@ orbit_update_z(struct ox_server *server)
 		if (view->tgt_opacity <= 0.01) {
 			continue;
 		}
-		double key = view->fullscreen ? -1.0 : (view == server->focused ? 0.0 : sin(view->tgt_angle));
+		double key;
+		if (view->fullscreen) {
+			key = -2.0;
+		} else if (view == server->focused) {
+			key = 2.0;
+		} else if (view->floating) {
+			key = 1.0;
+		} else {
+			key = sin(view->tgt_angle);
+		}
 		if (n >= ORBIT_MAX_SATS + 1) {
 			break;
 		}
@@ -227,7 +239,7 @@ orbit_tick(void *data)
 		} else {
 			moving |= lerp(&view->anim_x, view->tgt_x, 0.4, ANIM_SPEED);
 			moving |= lerp(&view->anim_y, view->tgt_y, 0.4, ANIM_SPEED);
-			if (view->tgt_opacity > 0.01 && fabs(view->tgt_x - view->anim_x) < 1.0 &&
+			if (view->tgt_opacity > 0.01 && view->want_ring && fabs(view->tgt_x - view->anim_x) < 1.0 &&
 			    fabs(view->tgt_y - view->anim_y) < 1.0) {
 				view->in_ring = true;
 				view->anim_angle = view->tgt_angle;
@@ -266,6 +278,7 @@ orbit_init(struct ox_server *server)
 {
 	server->focused = NULL;
 	server->focus_mode = false;
+	server->tile_mode = false;
 	server->axis_accum = 0.0;
 
 	/* Layer-shell trees are created in stacking order around the window
@@ -312,6 +325,9 @@ orbit_view_mapped(struct ox_view *view)
 
 	view->on_stage = true;
 	view->in_ring = false;
+	view->want_ring = false;
+	view->floating = false;
+	view->float_box = g.core;
 	server->usable_box = g.usable;
 	server->core_box = g.core;
 	view->anim_x = g.core.x + g.core.width / 2.0;
@@ -341,6 +357,109 @@ orbit_place_view(struct ox_view *view)
 	view_set_core(view, g.core.x, g.core.y, g.core.width, g.core.height, server->focus_mode);
 }
 
+/* Tiling layout: the focused view is the master column on the left, the
+ * other views are stacked vertically on the right.  Floating and
+ * fullscreen views stay as they are. */
+static void
+orbit_arrange_tile(struct ox_server *server, struct orbit_geom *g)
+{
+	int ntile = 0;
+	struct ox_view *view;
+	wl_list_for_each (view, &server->views, link) {
+		if (orbit_view_is_tiled(view) && view->on_stage) {
+			ntile++;
+		}
+	}
+
+	struct ox_view **tiled = NULL;
+	if (ntile > 0) {
+		tiled = calloc((size_t) ntile, sizeof(*tiled));
+		if (tiled == NULL) {
+			return;
+		}
+
+		int n = 0;
+		if (server->focused != NULL && orbit_view_is_tiled(server->focused) &&
+		    server->focused->on_stage) {
+			tiled[n++] = server->focused;
+		}
+		wl_list_for_each (view, &server->views, link) {
+			if (!orbit_view_is_tiled(view) || !view->on_stage || view == server->focused) {
+				continue;
+			}
+			if (n < ntile) {
+				tiled[n++] = view;
+			}
+		}
+		ntile = n;
+	}
+
+	int gap = TILE_GAP;
+	int x = g->usable.x + gap;
+	int y = g->usable.y + gap;
+	int w = g->usable.width - 2 * gap;
+	int h = g->usable.height - 2 * gap;
+	if (w < 64 || h < 64) {
+		gap = 0;
+		x = g->usable.x;
+		y = g->usable.y;
+		w = g->usable.width;
+		h = g->usable.height;
+	}
+
+	int mw = 0;
+	if (ntile > 1) {
+		mw = (int) lround(w * TILE_MASTER);
+		if (mw > w - 160) {
+			mw = w - 160;
+		}
+		if (mw < w / 2) {
+			mw = w / 2;
+		}
+	}
+
+	for (int i = 0; i < ntile; i++) {
+		struct ox_view *tv = tiled[i];
+		struct wlr_box box;
+
+		if (ntile == 1) {
+			box = (struct wlr_box){.x = x, .y = y, .width = w, .height = h};
+		} else if (i == 0) {
+			box = (struct wlr_box){.x = x, .y = y, .width = mw, .height = h};
+		} else {
+			int s = ntile - 1;
+			int idx = i - 1;
+			int sh = (h - gap * (s - 1)) / s;
+			if (sh <= 0) {
+				sh = 1;
+			}
+			int sy = y + idx * (sh + gap);
+			box = (struct wlr_box){
+				.x = x + mw + gap,
+				.y = sy,
+				.width = w - mw - gap,
+				.height = sh,
+			};
+		}
+
+		tv->floating = false;
+		tv->in_ring = false;
+		tv->want_ring = false;
+		view_set_core(tv, box.x, box.y, box.width, box.height, false);
+		wlr_log(WLR_DEBUG, "tile view %u: %dx%d at %d,%d (conf %dx%d)", tv->id, box.width, box.height,
+			box.x, box.y, tv->conf_w, tv->conf_h);
+		tv->tgt_x = box.x + box.width / 2.0;
+		tv->tgt_y = box.y + box.height / 2.0;
+		tv->tgt_scale = 1.0;
+		tv->tgt_opacity = 1.0;
+		if (tv->scene_tree != NULL) {
+			wlr_scene_node_set_enabled(&tv->scene_tree->node, true);
+		}
+	}
+
+	free(tiled);
+}
+
 void
 orbit_arrange(struct ox_server *server)
 {
@@ -350,6 +469,42 @@ orbit_arrange(struct ox_server *server)
 	server->core_box = g.core;
 	wlr_log(WLR_DEBUG, "arrange: usable %dx%d at %d,%d core %dx%d at %d,%d", g.usable.width,
 		g.usable.height, g.usable.x, g.usable.y, g.core.width, g.core.height, g.core.x, g.core.y);
+
+	if (server->tile_mode) {
+		/* Non-tiled views (floats, fullscreen) keep their own boxes. */
+		struct ox_view *view;
+		wl_list_for_each (view, &server->views, link) {
+			if (!view_is_managed(view) || !view->on_stage) {
+				continue;
+			}
+			if (view->fullscreen) {
+				view_set_core(view, g.full.x, g.full.y, g.full.width, g.full.height, false);
+				view->in_ring = false;
+				view->want_ring = false;
+				view->tgt_x = g.full.x + g.full.width / 2.0;
+				view->tgt_y = g.full.y + g.full.height / 2.0;
+				view->tgt_scale = 1.0;
+				view->tgt_opacity = 1.0;
+			} else if (view->floating) {
+				struct wlr_box box = view->float_box;
+				view_set_core(view, box.x, box.y, box.width, box.height, false);
+				view->in_ring = false;
+				view->want_ring = false;
+				view->tgt_x = box.x + box.width / 2.0;
+				view->tgt_y = box.y + box.height / 2.0;
+				view->tgt_scale = 1.0;
+				view->tgt_opacity = 1.0;
+			}
+			if (view->scene_tree != NULL) {
+				wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+			}
+		}
+		orbit_arrange_tile(server, &g);
+		orbit_update_z(server);
+		orbit_kick(server);
+		ipc_broadcast(server);
+		return;
+	}
 
 	int count = 0;
 	struct ox_view *view;
@@ -370,10 +525,21 @@ orbit_arrange(struct ox_server *server)
 
 	if (server->focused != NULL && view_is_managed(server->focused) && server->focused->on_stage) {
 		struct ox_view *focused = server->focused;
-		struct wlr_box box = focused->fullscreen ? g.full : g.core;
-		bool maximized = focused->fullscreen ? false : server->focus_mode;
+		struct wlr_box box;
+		if (focused->fullscreen) {
+			box = g.full;
+		} else if (focused->floating) {
+			box = focused->float_box;
+		} else {
+			box = g.core;
+		}
+		bool maximized = (focused->fullscreen || focused->floating) ? false : server->focus_mode;
+		if (!focused->fullscreen) {
+			focused->float_box = box;
+		}
 		view_set_core(focused, box.x, box.y, box.width, box.height, maximized);
 		focused->in_ring = false;
+		focused->want_ring = false;
 		focused->tgt_x = box.x + box.width / 2.0;
 		focused->tgt_y = box.y + box.height / 2.0;
 		focused->tgt_scale = 1.0;
@@ -395,8 +561,34 @@ orbit_arrange(struct ox_server *server)
 				wlr_scene_node_set_enabled(&view->scene_tree->node, true);
 			}
 			view->in_ring = false;
+			view->want_ring = false;
 			view->tgt_x = g.full.x + g.full.width / 2.0;
 			view->tgt_y = g.full.y + g.full.height / 2.0;
+			view->tgt_scale = 1.0;
+			view->tgt_opacity = 1.0;
+			continue;
+		}
+
+		if (server->focus_mode) {
+			/* Fade out in place: do not disturb the ring. */
+			view->tgt_x = view->anim_x;
+			view->tgt_y = view->anim_y;
+			view->tgt_scale = 0.85;
+			view->tgt_opacity = 0.0;
+			view->want_ring = false;
+			continue;
+		}
+
+		if (view->floating) {
+			struct wlr_box box = view->float_box;
+			view_set_core(view, box.x, box.y, box.width, box.height, false);
+			if (view->scene_tree != NULL) {
+				wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+			}
+			view->in_ring = false;
+			view->want_ring = false;
+			view->tgt_x = box.x + box.width / 2.0;
+			view->tgt_y = box.y + box.height / 2.0;
 			view->tgt_scale = 1.0;
 			view->tgt_opacity = 1.0;
 			continue;
@@ -407,12 +599,13 @@ orbit_arrange(struct ox_server *server)
 			wlr_scene_node_set_enabled(&view->scene_tree->node, true);
 		}
 
-		if (server->focus_mode || i >= nring) {
+		if (i >= nring) {
 			/* Fade out in place: do not disturb the ring. */
 			view->tgt_x = view->anim_x;
 			view->tgt_y = view->anim_y;
 			view->tgt_scale = 0.85;
 			view->tgt_opacity = 0.0;
+			view->want_ring = false;
 			continue;
 		}
 
@@ -428,6 +621,7 @@ orbit_arrange(struct ox_server *server)
 		view->tgt_angle = tgt;
 		view->tgt_x = g.cx + g.ea * cos(tgt);
 		view->tgt_y = g.cy + g.eb * sin(tgt);
+		view->want_ring = true;
 
 		double depth = (sin(tgt) + 1.0) / 2.0; /* 0 = far, 1 = front */
 		view->tgt_scale = ORBIT_SAT_SCALE_MIN + (ORBIT_SAT_SCALE_MAX - ORBIT_SAT_SCALE_MIN) * depth;
@@ -494,6 +688,105 @@ void
 orbit_toggle_focus_mode(struct ox_server *server)
 {
 	server->focus_mode = !server->focus_mode;
+	if (server->focus_mode) {
+		server->tile_mode = false;
+	}
+	orbit_arrange(server);
+}
+
+void
+orbit_toggle_tile_mode(struct ox_server *server)
+{
+	server->tile_mode = !server->tile_mode;
+	if (server->tile_mode) {
+		server->focus_mode = false;
+	}
+	orbit_arrange(server);
+}
+
+bool
+orbit_view_is_tiled(struct ox_view *view)
+{
+	return view_is_managed(view) && view->on_stage && !view->floating && !view->fullscreen;
+}
+
+void
+orbit_float_begin(struct ox_view *view, struct wlr_box box)
+{
+	if (view == NULL || view->scene_tree == NULL || box.width <= 0 || box.height <= 0) {
+		return;
+	}
+
+	view->floating = true;
+	view->float_box = box;
+	view->in_ring = false;
+	view->tgt_x = box.x + box.width / 2.0;
+	view->tgt_y = box.y + box.height / 2.0;
+	view->tgt_scale = 1.0;
+	view->tgt_opacity = 1.0;
+	/* A grab may start on a miniature: jump to the real size at once so
+	 * that the drag feels immediate. */
+	view->anim_x = view->tgt_x;
+	view->anim_y = view->tgt_y;
+	view->anim_scale = 1.0;
+	view->anim_opacity = 1.0;
+	wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+	view_set_core(view, box.x, box.y, box.width, box.height, false);
+	orbit_apply(view);
+}
+
+void
+orbit_float_update(struct ox_view *view, struct wlr_box box)
+{
+	if (view == NULL || view->scene_tree == NULL || box.width <= 0 || box.height <= 0) {
+		return;
+	}
+
+	view->floating = true;
+	view->float_box = box;
+	view->in_ring = false;
+	view->tgt_x = box.x + box.width / 2.0;
+	view->tgt_y = box.y + box.height / 2.0;
+	view->tgt_scale = 1.0;
+	view->tgt_opacity = 1.0;
+	view->anim_x = view->tgt_x;
+	view->anim_y = view->tgt_y;
+	view->anim_scale = 1.0;
+	view->anim_opacity = 1.0;
+	view_set_core(view, box.x, box.y, box.width, box.height, false);
+	orbit_apply(view);
+}
+
+void
+orbit_float_end(struct ox_view *view)
+{
+	if (view == NULL) {
+		return;
+	}
+	orbit_arrange(view->server);
+}
+
+void
+orbit_toggle_floating(struct ox_server *server)
+{
+	struct ox_view *view = server->focused;
+	if (view == NULL || !view_is_managed(view)) {
+		return;
+	}
+
+	if (view->floating) {
+		view->floating = false;
+	} else {
+		int w = view->conf_w > 0 ? view->conf_w : server->core_box.width;
+		int h = view->conf_h > 0 ? view->conf_h : server->core_box.height;
+		struct wlr_box box = {
+			.x = (int) lround(view->tgt_x - w / 2.0),
+			.y = (int) lround(view->tgt_y - h / 2.0),
+			.width = w,
+			.height = h,
+		};
+		orbit_float_begin(view, box);
+	}
 	orbit_arrange(server);
 }
 

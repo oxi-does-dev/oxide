@@ -172,6 +172,8 @@ view_unmap(struct ox_view *view)
 {
 	struct ox_server *server = view->server;
 
+	seat_cancel_grab(server->seat, view);
+
 	wl_list_remove(&view->link);
 
 	wl_list_remove(&view->request_activate.link);
@@ -302,6 +304,8 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->type = type;
 	view->impl = impl;
 	view->id = ++server->next_view_id;
+	view->floating = false;
+	view->want_ring = false;
 }
 
 struct ox_view *

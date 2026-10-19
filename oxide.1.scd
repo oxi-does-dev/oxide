@@ -22,9 +22,15 @@ the windows, top and overlay above; exclusive zones shrink the usable area.
 # WINDOW MODEL
 
 *Super+F* or *Super+Space* toggles focus mode, where the core fills the whole
-usable area. *Super+Tab*, *Super+J/K*, the arrow keys and *Alt+Tab* cycle the
-ring. Clicking a miniature focuses it; clicking the core is passed to the
-application. Scrolling with *Super* held rotates the ring.
+usable area. *Super+Shift+F* (or *Super+Shift+Space*) switches to a tiling
+layout: the focused window is the master column on the left, the other windows
+are stacked on the right. *Super+Tab*, *Super+J/K*, the arrow keys and
+*Alt+Tab* cycle the ring. Clicking a miniature focuses it; clicking the core
+is passed to the application. Scrolling with *Super* held rotates the ring.
+
+*Super+Left mouse button* drags a window and *Super+Right mouse button*
+resizes it from the nearest corner. A window moved or resized this way
+becomes floating and stays above the layout; *Super+Shift+M* puts it back.
 
 # IPC
 
@@ -37,7 +43,7 @@ oxide msg subscribe --json
 oxide msg focus --json | --id N
 oxide msg layout
 oxide msg action switch-layout next|prev
-oxide msg action cycle|focus-mode|close-window|quit
+oxide msg action cycle|focus-mode|tile-mode|float-toggle|close-window|quit
 ```
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with
