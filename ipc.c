@@ -26,7 +26,7 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
-#include "orbit.h"
+#include "sitoa.h"
 #include "seat.h"
 #include "server.h"
 #include "view.h"
@@ -283,9 +283,9 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 
 	buf_puts(b, "{\"State\":{\"layout_short\":");
 	buf_json_string(b, layout);
-	buf_puts(b, ",\"mode\":\"");
-	buf_puts(b, server->tile_mode ? "tile" : (server->focus_mode ? "focus" : "orbit"));
-	buf_puts(b, "\",\"windows\":[");
+	buf_puts(b, ",\"mode\":\"sitoa\",\"overview\":");
+	buf_puts(b, server->overview ? "true" : "false");
+	buf_puts(b, ",\"windows\":[");
 
 	bool first = true;
 	struct ox_view *view;
@@ -310,6 +310,15 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		buf_puts(b, view == server->focused ? "true" : "false");
 		buf_puts(b, ",\"floating\":");
 		buf_puts(b, view->floating ? "true" : "false");
+		buf_puts(b, ",\"fullscreen\":");
+		buf_puts(b, view->fullscreen ? "true" : "false");
+		buf_puts(b, ",\"slot\":");
+		char slot = sitoa_slot_letter(view->slot);
+		if (slot != '\0') {
+			buf_printf(b, "\"%c\"", slot);
+		} else {
+			buf_puts(b, "null");
+		}
 		buf_putc(b, '}');
 
 		free(title);
@@ -498,43 +507,46 @@ handle_command(struct ipc_client *client, char *line)
 			seat_sync_layout(server->seat);
 		} else if (strcmp(action, "cycle") == 0) {
 			const char *dir = argc > 2 ? argv[2] : "next";
-			orbit_cycle(server, strcmp(dir, "prev") == 0 ? -1 : 1);
+			sitoa_cycle(server, strcmp(dir, "prev") == 0 ? -1 : 1);
 			ok = true;
 		} else if (strcmp(action, "close-window") == 0) {
 			if (server->focused != NULL) {
-				server->focused->impl->close(server->focused);
+				sitoa_close_current(server);
 				ok = true;
 			}
-		} else if (strcmp(action, "focus-mode") == 0) {
+		} else if (strcmp(action, "overview") == 0) {
 			const char *mode = argc > 2 ? argv[2] : "toggle";
 			if (strcmp(mode, "on") == 0) {
-				server->focus_mode = true;
-				server->tile_mode = false;
-			} else if (strcmp(mode, "off") == 0) {
-				server->focus_mode = false;
-			} else {
-				server->focus_mode = !server->focus_mode;
-				if (server->focus_mode) {
-					server->tile_mode = false;
+				if (!server->overview) {
+					sitoa_overview_toggle(server);
 				}
+			} else if (strcmp(mode, "off") == 0) {
+				if (server->overview) {
+					sitoa_overview_close(server, false);
+				}
+			} else {
+				sitoa_overview_toggle(server);
 			}
-			orbit_arrange(server);
 			ok = true;
-		} else if (strcmp(action, "tile-mode") == 0) {
+		} else if (strcmp(action, "fullscreen") == 0) {
 			const char *mode = argc > 2 ? argv[2] : "toggle";
 			if (strcmp(mode, "on") == 0) {
-				server->tile_mode = true;
-				server->focus_mode = false;
-				orbit_arrange(server);
+				if (server->focused != NULL) {
+					view_set_fullscreen(server->focused, true);
+				}
 			} else if (strcmp(mode, "off") == 0) {
-				server->tile_mode = false;
-				orbit_arrange(server);
+				if (server->focused != NULL) {
+					view_set_fullscreen(server->focused, false);
+				}
 			} else {
-				orbit_toggle_tile_mode(server);
+				sitoa_toggle_fullscreen(server);
 			}
+			ok = true;
+		} else if (strcmp(action, "maximize") == 0) {
+			sitoa_maximize(server);
 			ok = true;
 		} else if (strcmp(action, "float-toggle") == 0) {
-			orbit_toggle_floating(server);
+			sitoa_toggle_floating(server);
 			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);

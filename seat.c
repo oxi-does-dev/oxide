@@ -44,7 +44,7 @@
 
 #include "ipc.h"
 #include "layer.h"
-#include "orbit.h"
+#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -541,15 +541,25 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
 	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
 
+	/* Super+Alt+<letter>: bind the focused window to a slot, switch to the
+	 * window bound to it, or unbind it.  Super+Alt+Space toggles floating. */
+	if (alt) {
+		if (sitoa_slot_key(server, keycode)) {
+			return true;
+		}
+		if (keycode == KEY_SPACE) {
+			sitoa_toggle_floating(server);
+			return true;
+		}
+	}
+
 	switch (keycode) {
 	case KEY_ENTER:
 	case KEY_KPENTER:
 		ox_spawn(terminal_cmd());
 		return true;
 	case KEY_T:
-		if (alt) {
-			ox_spawn("foot");
-		} else if (shift) {
+		if (shift) {
 			ox_spawn("alacritty");
 		} else {
 			ox_spawn("kitty");
@@ -558,9 +568,12 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 	case KEY_Q:
 		if (shift) {
 			server_terminate(server);
-		} else if (server->focused != NULL) {
-			server->focused->impl->close(server->focused);
+		} else {
+			sitoa_close_current(server);
 		}
+		return true;
+	case KEY_W:
+		sitoa_overview_toggle(server);
 		return true;
 	case KEY_D:
 		ox_signal("launcher");
@@ -574,37 +587,22 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			return true;
 		}
 		return false;
-	case KEY_SPACE:
-	case KEY_X:
-		if (shift && keycode == KEY_SPACE) {
-			orbit_toggle_tile_mode(server);
-		} else {
-			orbit_toggle_focus_mode(server);
-		}
-		return true;
 	case KEY_F:
-		if (shift) {
-			orbit_toggle_tile_mode(server);
-		} else {
-			orbit_toggle_focus_mode(server);
-		}
+		sitoa_toggle_fullscreen(server);
 		return true;
-	case KEY_M:
+	case KEY_C:
 		if (shift) {
-			orbit_toggle_floating(server);
+			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
+		} else if (server->overview) {
+			/* In the grid, Super+C commits the selection. */
+			sitoa_overview_close(server, true);
 		} else {
-			orbit_toggle_focus_mode(server);
+			sitoa_maximize(server);
 		}
 		return true;
 	case KEY_S:
 		if (shift) {
 			ox_spawn_home(".local/bin/driftshell-shot", NULL);
-			return true;
-		}
-		return false;
-	case KEY_C:
-		if (shift) {
-			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
 			return true;
 		}
 		return false;
@@ -629,12 +627,12 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_LEFT:
 	case KEY_K:
-		orbit_cycle(server, -1);
+		sitoa_cycle(server, -1);
 		return true;
 	case KEY_RIGHT:
 	case KEY_J:
 	case KEY_TAB:
-		orbit_cycle(server, shift ? -1 : 1);
+		sitoa_cycle(server, shift ? -1 : 1);
 		return true;
 	default:
 		return false;
@@ -645,14 +643,49 @@ static bool
 handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t *syms, int nsyms,
 		  uint32_t modifiers)
 {
+	/* The overview grid is modal for navigation: arrows/hjkl move the
+	 * selection, Enter switches to it, Escape closes the grid. */
+	if (server->overview && (modifiers & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL)) == 0) {
+		switch (keycode) {
+		case KEY_ESC:
+			sitoa_overview_close(server, false);
+			return true;
+		case KEY_ENTER:
+		case KEY_KPENTER:
+			sitoa_overview_close(server, true);
+			return true;
+		case KEY_LEFT:
+		case KEY_H:
+			sitoa_overview_move(server, -1, 0);
+			return true;
+		case KEY_RIGHT:
+		case KEY_L:
+			sitoa_overview_move(server, 1, 0);
+			return true;
+		case KEY_UP:
+		case KEY_K:
+			sitoa_overview_move(server, 0, -1);
+			return true;
+		case KEY_DOWN:
+		case KEY_J:
+			sitoa_overview_move(server, 0, 1);
+			return true;
+		case KEY_TAB:
+			sitoa_overview_move(server, 1, 0);
+			return true;
+		default:
+			break;
+		}
+	}
+
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
 		return handle_logo_keybinding(server, keycode, modifiers);
 	}
 
-	/* Alt+Tab cycles the ring, like in driftwm.  Match the keycode so
+	/* Alt+Tab cycles the windows, like in driftwm.  Match the keycode so
 	 * that the binding survives a layout switch as well. */
 	if ((modifiers & WLR_MODIFIER_ALT) != 0 && keycode == KEY_TAB) {
-		orbit_cycle(server, (modifiers & WLR_MODIFIER_SHIFT) ? -1 : 1);
+		sitoa_cycle(server, (modifiers & WLR_MODIFIER_SHIFT) ? -1 : 1);
 		return true;
 	}
 
@@ -697,6 +730,27 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 	bool handled = false;
 	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard);
 	seat->modifiers = modifiers;
+
+	/* Bare Super tap (press and release without any other key) opens the
+	 * launcher, like in driftwm. */
+	bool logo = event->keycode == KEY_LEFTMETA || event->keycode == KEY_RIGHTMETA;
+	if (logo) {
+		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+			if (!seat->logo_held) {
+				seat->logo_held = true;
+				seat->logo_tap = true;
+			}
+		} else if (seat->logo_held) {
+			bool tap = seat->logo_tap;
+			seat->logo_held = false;
+			seat->logo_tap = false;
+			if (tap) {
+				ox_signal("launcher");
+			}
+		}
+	} else if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		seat->logo_tap = false;
+	}
 
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
@@ -1039,8 +1093,27 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	struct wlr_pointer_axis_event *event = data;
 	struct ox_server *server = seat->server;
 
-	/* Rotating the ring: Super + scroll, or a horizontal two-finger
-	 * swipe on the touchpad. */
+	/* In the grid, scrolling moves the selection.  Outside it, Super+scroll
+	 * (or a horizontal two-finger swipe on the touchpad) cycles windows. */
+	double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
+
+	if (server->overview) {
+		server->axis_accum += event->delta;
+		while (server->axis_accum >= threshold) {
+			server->axis_accum -= threshold;
+			sitoa_overview_move(server, 0, 1);
+		}
+		while (server->axis_accum <= -threshold) {
+			server->axis_accum += threshold;
+			sitoa_overview_move(server, 0, -1);
+		}
+		if (fabs(server->axis_accum) > 4.0 * threshold) {
+			server->axis_accum = 0.0;
+		}
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
+	}
+
 	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
 	if (!rotate && event->source == WL_POINTER_AXIS_SOURCE_FINGER &&
 	    event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
@@ -1048,15 +1121,14 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	}
 
 	if (rotate) {
-		double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
 		server->axis_accum += event->delta;
 		while (server->axis_accum >= threshold) {
 			server->axis_accum -= threshold;
-			orbit_cycle(server, 1);
+			sitoa_cycle(server, 1);
 		}
 		while (server->axis_accum <= -threshold) {
 			server->axis_accum += threshold;
-			orbit_cycle(server, -1);
+			sitoa_cycle(server, -1);
 		}
 		if (fabs(server->axis_accum) > 4.0 * threshold) {
 			server->axis_accum = 0.0;
@@ -1085,11 +1157,16 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 		seat_set_focus(seat, view);
 	}
 
-	int w = view->conf_w > 0 ? view->conf_w : server->core_box.width;
-	int h = view->conf_h > 0 ? view->conf_h : server->core_box.height;
+	/* Moving a fullscreen window detaches it from fullscreen first. */
+	if (view->fullscreen) {
+		view_set_fullscreen(view, false);
+	}
+
+	int w = view->conf_w > 0 ? view->conf_w : server->usable_box.width;
+	int h = view->conf_h > 0 ? view->conf_h : server->usable_box.height;
 	struct wlr_box box = {
-		.x = (int) lround(view->tgt_x - w / 2.0),
-		.y = (int) lround(view->tgt_y - h / 2.0),
+		.x = view->lx,
+		.y = view->ly,
 		.width = w,
 		.height = h,
 	};
@@ -1110,7 +1187,7 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 				   (top ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
 	}
 
-	orbit_float_begin(view, box);
+	sitoa_float_begin(view, box);
 }
 
 static void
@@ -1161,7 +1238,7 @@ seat_update_grab(struct ox_seat *seat)
 	    box.height == view->float_box.height) {
 		return;
 	}
-	orbit_float_update(view, box);
+	sitoa_float_update(view, box);
 }
 
 static void
@@ -1173,7 +1250,7 @@ seat_end_grab(struct ox_seat *seat)
 	seat->grab_button = 0;
 	seat->grab_edges = 0;
 	if (view != NULL && view->on_stage) {
-		orbit_float_end(view);
+		sitoa_float_end(view);
 	}
 }
 
@@ -1196,6 +1273,21 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 	struct ox_seat *seat = wl_container_of(listener, seat, cursor_button);
 	struct wlr_pointer_button_event *event = data;
 	struct ox_server *server = seat->server;
+
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		seat->logo_tap = false;
+	}
+
+	/* The grid is modal: a click picks a thumbnail, nothing is forwarded
+	 * to the clients.  The release is swallowed as well. */
+	if (server->overview) {
+		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+			sitoa_overview_click(server, seat->cursor->x, seat->cursor->y);
+			seat->swallow_button = true;
+		}
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
+	}
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		/* Super+left drags a view around, Super+right resizes it. */
@@ -1238,15 +1330,9 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 			struct ox_view *view =
 				desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
 			if (view != NULL && view != server->focused) {
-				/* A click on a ring miniature promotes it into the core
-				 * instead of being forwarded to the application.  Tiled
-				 * and floating windows get the click as usual. */
+				/* Click-to-focus; the click itself is forwarded
+				 * to the application as usual. */
 				seat_set_focus(seat, view);
-				if (!server->tile_mode && !view->floating) {
-					seat->swallow_button = true;
-					wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-					return;
-				}
 			}
 		}
 	}
@@ -1275,6 +1361,13 @@ static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
+	/* The grid does not forward pointer motion to the clients. */
+	if (seat->server->overview) {
+		wlr_seat_pointer_clear_focus(seat->seat);
+		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
+		return;
+	}
+
 	if (seat->grab_mode != OX_GRAB_NONE) {
 		seat_update_grab(seat);
 		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
@@ -1638,7 +1731,7 @@ seat_set_focus(struct ox_seat *seat, struct ox_view *view)
 		view_activate(prev_view, false);
 	}
 
-	orbit_focus(server, view);
+	sitoa_focus(server, view);
 
 	view_activate(view, true);
 	char *title = view_get_title(view);

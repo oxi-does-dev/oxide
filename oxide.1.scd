@@ -10,27 +10,33 @@ oxide - a Wayland kiosk compositor
 
 # DESCRIPTION
 
-Oxide is a Wayland compositor built on cage with the *Orbit* window model:
-the focused window sits in the centre (the core), while all other windows are
-shown as live miniatures on an ellipse around it. Changing focus rotates the
-ring: the front miniature flies into the core and the previous core joins the
-tail of the ring.
+Oxide is a Wayland compositor built on cage with the *Sitoa* window model
+("to bind" in Finnish): every window fills the usable area by default and
+switching windows raises the focused one, instead of rearranging a tiling
+grid. Windows can be bound to key slots that are assigned on the fly.
 
 Layer-shell panels are supported: background and bottom layers render below
 the windows, top and overlay above; exclusive zones shrink the usable area.
+A focused fullscreen window is raised above the top layer.
 
 # WINDOW MODEL
 
-*Super+F* or *Super+Space* toggles focus mode, where the core fills the whole
-usable area. *Super+Shift+F* (or *Super+Shift+Space*) switches to a tiling
-layout: the focused window is the master column on the left, the other windows
-are stacked on the right. *Super+Tab*, *Super+J/K*, the arrow keys and
-*Alt+Tab* cycle the ring. Clicking a miniature focuses it; clicking the core
-is passed to the application. Scrolling with *Super* held rotates the ring.
+Every managed window fills the usable area; the focused window is on top.
+*Super+F* toggles true fullscreen (covering layer-shell panels), *Super+C*
+puts the window back into the usable area, and *Super+Alt+Space* toggles
+floating, where *Super+Left mouse button* drags the window and *Super+Right
+mouse button* resizes it from the nearest corner.
 
-*Super+Left mouse button* drags a window and *Super+Right mouse button*
-resizes it from the nearest corner. A window moved or resized this way
-becomes floating and stays above the layout; *Super+Shift+M* puts it back.
+*Super+Alt+<letter>* binds the focused window to that slot: on a free slot the
+window is bound, on a slot owned by another window Oxide switches to it, and
+on the focused window's own slot the binding is removed. *Super+W* opens the
+grid of all windows as live thumbnails: a click or *Enter* switches to the
+selected window, the arrow keys and *H/J/K/L* move the selection, *Escape*
+closes the grid, and *Super+Alt+<letter>* binds the selected window.
+
+*Super+Tab*, *Super+J/K*, the arrow keys and *Alt+Tab* cycle the windows;
+scrolling with *Super* held does the same (in the grid it moves the
+selection). A bare *Super* tap opens the launcher.
 
 Key bindings are matched by physical key (evdev keycode), so they behave
 identically in the *us* and *ru* layouts.
@@ -46,7 +52,7 @@ oxide msg subscribe --json
 oxide msg focus --json | --id N
 oxide msg layout
 oxide msg action switch-layout next|prev
-oxide msg action cycle|focus-mode|tile-mode|float-toggle|close-window|quit
+oxide msg action cycle|overview|fullscreen|maximize|float-toggle|close-window|quit
 ```
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with

@@ -17,7 +17,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 
-#include "orbit.h"
+#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -119,10 +119,10 @@ view_resize(struct ox_view *view, int width, int height)
 	}
 }
 
-/* Configure the view to a rectangle.  The orbit model sizes every managed
- * window to the core box; miniatures on the ring are scaled at the scene
- * level rather than reconfigured.  Repeated identical configures are
- * suppressed, so this is cheap to call from the layout code. */
+/* Configure the view to a rectangle.  Sitoa sizes every managed window to
+ * the usable area (or its floating/fullscreen box); the overview grid only
+ * scales the scene, it does not reconfigure clients.  Repeated identical
+ * configures are suppressed, so this is cheap to call from the layout code. */
 void
 view_set_core(struct ox_view *view, int x, int y, int width, int height, bool maximized)
 {
@@ -149,22 +149,39 @@ view_set_core(struct ox_view *view, int x, int y, int width, int height, bool ma
 }
 
 void
+view_set_fullscreen(struct ox_view *view, bool fullscreen)
+{
+	if (view->fullscreen == fullscreen) {
+		return;
+	}
+
+	view->fullscreen = fullscreen;
+	if (view->impl->set_fullscreen != NULL) {
+		view->impl->set_fullscreen(view, fullscreen);
+	}
+	if (view->foreign_toplevel_handle != NULL) {
+		wlr_foreign_toplevel_handle_v1_set_fullscreen(view->foreign_toplevel_handle, fullscreen);
+	}
+	sitoa_arrange(view->server);
+}
+
+void
 view_position(struct ox_view *view)
 {
-	orbit_place_view(view);
+	sitoa_place_view(view);
 }
 
 void
 view_position_all(struct ox_server *server)
 {
-	orbit_arrange(server);
+	sitoa_arrange(server);
 }
 
 static void
 handle_view_surface_commit(struct wl_listener *listener, void *data)
 {
 	struct ox_view *view = wl_container_of(listener, view, surface_commit);
-	orbit_view_commit(view);
+	sitoa_view_commit(view);
 }
 
 void
@@ -193,13 +210,12 @@ view_unmap(struct ox_view *view)
 	}
 
 	view->on_stage = false;
-	view->in_ring = false;
 
 	if (server->focused == view) {
 		server->focused = NULL;
 	}
 
-	orbit_arrange(server);
+	sitoa_arrange(server);
 }
 
 void
@@ -245,7 +261,7 @@ view_map(struct ox_view *view, struct wlr_surface *surface)
 	} else
 #endif
 	{
-		orbit_view_mapped(view);
+		sitoa_view_mapped(view);
 	}
 
 	wl_list_insert(&server->views, &view->link);
@@ -280,8 +296,8 @@ view_destroy(struct ox_view *view)
 
 	view->impl->destroy(view);
 
-	/* Focus the most recent remaining view (the ring will rotate on its
-	 * own once the layout is recomputed). */
+	/* Focus the most recent remaining view; the layout is recomputed
+	 * afterwards. */
 	if (server->focused == view) {
 		server->focused = NULL;
 	}
@@ -294,7 +310,7 @@ view_destroy(struct ox_view *view)
 		}
 	}
 
-	orbit_arrange(server);
+	sitoa_arrange(server);
 }
 
 void
@@ -304,8 +320,10 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->type = type;
 	view->impl = impl;
 	view->id = ++server->next_view_id;
+	view->slot = -1;
+	view->overview_scale = 1.0;
 	view->floating = false;
-	view->want_ring = false;
+	view->fullscreen = false;
 }
 
 struct ox_view *

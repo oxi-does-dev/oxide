@@ -31,21 +31,18 @@ struct ox_view {
 	/* The view has a position in layout coordinates. */
 	int lx, ly;
 
-	/* Orbit animation state; positions are window centres in layout
-	 * coordinates. */
-	double anim_x, anim_y;
-	double anim_scale, anim_opacity;
-	double tgt_x, tgt_y;
-	double tgt_scale, tgt_opacity;
-	double anim_angle, tgt_angle;
-	bool in_ring;
-	bool want_ring;
+	/* Sitoa state (see sitoa.c). */
 	bool on_stage;
 	bool fullscreen;
 	/* Freely placed by the user (mouse move/resize): the view keeps its
-	 * own box instead of following the orbit ring or the tile grid. */
+	 * own box instead of filling the usable area. */
 	bool floating;
 	struct wlr_box float_box;
+	/* Super+Alt+<letter> slot: index into the letter table, -1 = unbound. */
+	int slot;
+	/* Drawn rectangle while the Super+W grid is open. */
+	struct wlr_box overview_box;
+	double overview_scale;
 	int conf_w, conf_h;
 	bool conf_max;
 	struct wl_listener surface_commit;
@@ -66,6 +63,7 @@ struct ox_view_impl {
 	void (*activate)(struct ox_view *view, bool activate);
 	void (*maximize)(struct ox_view *view, int output_width, int output_height);
 	void (*resize)(struct ox_view *view, int width, int height);
+	void (*set_fullscreen)(struct ox_view *view, bool fullscreen);
 	void (*close)(struct ox_view *view);
 	void (*destroy)(struct ox_view *view);
 };
@@ -78,6 +76,7 @@ bool view_is_transient_for(struct ox_view *child, struct ox_view *parent);
 bool view_is_managed(struct ox_view *view);
 void view_activate(struct ox_view *view, bool activate);
 void view_resize(struct ox_view *view, int width, int height);
+void view_set_fullscreen(struct ox_view *view, bool fullscreen);
 void view_set_core(struct ox_view *view, int x, int y, int width, int height, bool maximized);
 void view_position(struct ox_view *view);
 void view_position_all(struct ox_server *server);

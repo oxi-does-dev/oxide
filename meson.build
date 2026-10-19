@@ -96,7 +96,7 @@ oxide_sources = [
   'idle_inhibit_v1.c',
   'ipc.c',
   'layer.c',
-  'orbit.c',
+  'sitoa.c',
   'output.c',
   'seat.c',
   'util.c',

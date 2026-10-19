@@ -33,10 +33,15 @@ struct ox_seat {
 	struct wl_listener cursor_axis;
 	struct wl_listener cursor_frame;
 
-	/* Last known modifier state, for axis-driven ring rotation. */
+	/* Last known modifier state, for axis-driven window cycling. */
 	uint32_t modifiers;
-	/* A press on a ring miniature is swallowed, and so is its release. */
+	/* A press on a thumbnail or in the overview is swallowed, and so is
+	 * its release. */
 	bool swallow_button;
+	/* Bare Super tap opens the launcher (driftwm parity).  Any other key
+	 * or a pointer button cancels the tap. */
+	bool logo_held;
+	bool logo_tap;
 
 	/* Super+drag interactive move/resize of a view. */
 	enum ox_grab_mode {

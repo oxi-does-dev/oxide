@@ -120,6 +120,13 @@ close(struct ox_view *view)
 }
 
 static void
+set_fullscreen_impl(struct ox_view *view, bool fullscreen)
+{
+	struct ox_xwayland_view *xwayland_view = xwayland_view_from_view(view);
+	wlr_xwayland_surface_set_fullscreen(xwayland_view->xwayland_surface, fullscreen);
+}
+
+static void
 handle_xwayland_surface_request_fullscreen(struct wl_listener *listener, void *data)
 {
 	struct ox_xwayland_view *xwayland_view = wl_container_of(listener, xwayland_view, request_fullscreen);
@@ -201,6 +208,7 @@ static const struct ox_view_impl xwayland_view_impl = {
 	.activate = activate,
 	.maximize = maximize,
 	.resize = resize,
+	.set_fullscreen = set_fullscreen_impl,
 	.destroy = destroy,
 	.close = close,
 };

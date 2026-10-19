@@ -180,7 +180,7 @@ handle_output_layout_change(struct wl_listener *listener, void *data)
 	struct ox_server *server = wl_container_of(listener, server, output_layout_change);
 
 	/* Recompute exclusive zones for the new output geometry, which also
-	 * re-arranges the orbital windows. */
+	 * re-arranges the windows. */
 	layer_arrange(server);
 	update_output_manager_config(server);
 }

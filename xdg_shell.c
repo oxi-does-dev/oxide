@@ -215,6 +215,13 @@ set_fullscreen(struct ox_xdg_shell_view *xdg_shell_view, bool fullscreen)
 }
 
 static void
+set_fullscreen_impl(struct ox_view *view, bool fullscreen)
+{
+	struct ox_xdg_shell_view *xdg_shell_view = xdg_shell_view_from_view(view);
+	set_fullscreen(xdg_shell_view, fullscreen);
+}
+
+static void
 handle_xdg_toplevel_request_fullscreen(struct wl_listener *listener, void *data)
 {
 	struct ox_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, request_fullscreen);
@@ -328,6 +335,7 @@ static const struct ox_view_impl xdg_shell_view_impl = {
 	.activate = activate,
 	.maximize = maximize,
 	.resize = resize,
+	.set_fullscreen = set_fullscreen_impl,
 	.destroy = destroy,
 	.close = close,
 };

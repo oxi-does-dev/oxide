@@ -60,7 +60,7 @@
 #include "idle_inhibit_v1.h"
 #include "ipc.h"
 #include "layer.h"
-#include "orbit.h"
+#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -539,8 +539,8 @@ main(int argc, char *argv[])
 
 	server.scene_output_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
 
-	/* The orbital window model owns the window scene tree. */
-	orbit_init(&server);
+	/* The Sitoa window model owns the window scene tree. */
+	sitoa_init(&server);
 
 	if (!layer_init(&server)) {
 		ret = 1;
@@ -855,7 +855,7 @@ end:
 	}
 	layer_destroy(&server);
 	ipc_destroy(&server);
-	orbit_destroy(&server);
+	sitoa_destroy(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here
 	   with a proper wl_display. */

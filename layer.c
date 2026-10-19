@@ -18,7 +18,7 @@
 
 #include "ipc.h"
 #include "layer.h"
-#include "orbit.h"
+#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -58,7 +58,7 @@ tree_for_layer(struct ox_server *server, enum zwlr_layer_shell_v1_layer layer)
 }
 
 /* Reconfigure all layer surfaces, then shrink the usable box by the
- * exclusive zones.  The orbit model uses the first enabled output. */
+ * exclusive zones.  The Sitoa model uses the first enabled output. */
 void
 layer_arrange(struct ox_server *server)
 {

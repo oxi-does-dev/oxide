@@ -27,8 +27,7 @@ struct ox_view;
 
 struct ox_server {
 	struct wl_display *wl_display;
-	/* Head is the focused view, the rest follow the ring order. */
-	struct wl_list views;
+	struct wl_list views; // ox_view::link
 
 	/* Layer shell (see layer.c). */
 	struct wlr_layer_shell_v1 *layer_shell;
@@ -39,15 +38,14 @@ struct ox_server {
 	struct wlr_scene_tree *layer_top_tree;
 	struct wlr_scene_tree *layer_overlay_tree;
 
-	/* Orbit window model (see orbit.c). */
+	/* Sitoa window model (see sitoa.c). */
 	struct wlr_scene_tree *window_tree;
+	struct wlr_scene_tree *fullscreen_tree;
 	struct ox_view *focused;
-	bool focus_mode;
-	bool tile_mode;
-	struct wl_event_source *orbit_timer;
+	bool overview;
+	struct ox_view *overview_sel;
 	double axis_accum;
 	struct wlr_box usable_box;
-	struct wlr_box core_box;
 
 	/* IPC: `oxide msg` (see ipc.c). */
 	struct wl_event_source *ipc_source;
