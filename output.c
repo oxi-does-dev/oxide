@@ -34,6 +34,7 @@
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
 
+#include "layer.h"
 #include "output.h"
 #include "server.h"
 #include "view.h"
@@ -178,7 +179,9 @@ handle_output_layout_change(struct wl_listener *listener, void *data)
 {
 	struct ox_server *server = wl_container_of(listener, server, output_layout_change);
 
-	view_position_all(server);
+	/* Recompute exclusive zones for the new output geometry, which also
+	 * re-arranges the orbital windows. */
+	layer_arrange(server);
 	update_output_manager_config(server);
 }
 

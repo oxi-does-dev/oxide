@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <libinput.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,8 @@
 #endif
 
 #include "idle_inhibit_v1.h"
+#include "ipc.h"
+#include "layer.h"
 #include "orbit.h"
 #include "output.h"
 #include "seat.h"
@@ -348,6 +351,75 @@ parse_args(struct ox_server *server, int argc, char *argv[])
 	return true;
 }
 
+/* Spawn a shell command detached from the compositor: double-fork + setsid,
+ * so the process is reparented to init and never becomes a zombie. */
+static void
+spawn_detached(const char *command)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		wlr_log_errno(WLR_ERROR, "Cannot fork for autostart");
+		return;
+	}
+	if (pid == 0) {
+		setsid();
+		pid_t child = fork();
+		if (child != 0) {
+			_exit(child < 0 ? 127 : 0);
+		}
+		execl("/bin/sh", "sh", "-c", command, (char *) NULL);
+		_exit(127);
+	}
+
+	int status;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+}
+
+/* Run ~/.config/oxide/autostart (one sh -c command per line).  Runs after
+ * WAYLAND_DISPLAY and the IPC socket exist, so the shell finds us. */
+static void
+run_autostart(void)
+{
+	const char *config_home = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+	char path[PATH_MAX];
+
+	if (config_home != NULL && config_home[0] != '\0') {
+		snprintf(path, sizeof path, "%s/oxide/autostart", config_home);
+	} else if (home != NULL && home[0] != '\0') {
+		snprintf(path, sizeof path, "%s/.config/oxide/autostart", home);
+	} else {
+		return;
+	}
+
+	FILE *file = fopen(path, "r");
+	if (file == NULL) {
+		wlr_log(WLR_DEBUG, "No autostart file at %s", path);
+		return;
+	}
+
+	char line[2048];
+	while (fgets(line, sizeof line, file) != NULL) {
+		char *start = line;
+		while (*start == ' ' || *start == '\t') {
+			start++;
+		}
+		char *end = start + strlen(start);
+		while (end > start && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
+				       end[-1] == '\t')) {
+			*--end = '\0';
+		}
+		if (*start == '\0' || *start == '#') {
+			continue;
+		}
+		wlr_log(WLR_INFO, "Autostart: %s", start);
+		spawn_detached(start);
+	}
+
+	fclose(file);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -355,6 +427,12 @@ main(int argc, char *argv[])
 	struct wl_event_source *sigchld_source = NULL;
 	pid_t pid = 0;
 	int ret = 0, app_ret = 0;
+
+	/* `oxide msg ...` talks to the running compositor and must not try to
+	 * start a new one. */
+	if (argc > 1 && strcmp(argv[1], "msg") == 0) {
+		return ipc_client(argc - 1, argv + 1);
+	}
 
 #ifdef DEBUG
 	server.log_level = WLR_DEBUG;
@@ -463,6 +541,11 @@ main(int argc, char *argv[])
 
 	/* The orbital window model owns the window scene tree. */
 	orbit_init(&server);
+
+	if (!layer_init(&server)) {
+		ret = 1;
+		goto end;
+	}
 
 	struct wlr_compositor *compositor = wlr_compositor_create(server.wl_display, 6, server.renderer);
 	if (!compositor) {
@@ -714,6 +797,12 @@ main(int argc, char *argv[])
 		wlr_log(WLR_DEBUG, "Oxide " OXIDE_VERSION " is running on Wayland display %s", socket);
 	}
 
+	if (!ipc_init(&server, socket)) {
+		wlr_log(WLR_ERROR, "IPC is unavailable; `oxide msg` will not work");
+	}
+
+	run_autostart();
+
 #if OXIDE_HAS_XWAYLAND
 	if (xwayland) {
 		wlr_xwayland_set_seat(xwayland, server.seat->seat);
@@ -764,6 +853,8 @@ end:
 	if (sigchld_source) {
 		wl_event_source_remove(sigchld_source);
 	}
+	layer_destroy(&server);
+	ipc_destroy(&server);
 	orbit_destroy(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here

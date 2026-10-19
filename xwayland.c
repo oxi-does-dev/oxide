@@ -13,6 +13,7 @@
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
+#include "ipc.h"
 #include "server.h"
 #include "view.h"
 #include "xwayland.h"
@@ -124,6 +125,8 @@ handle_xwayland_surface_request_fullscreen(struct wl_listener *listener, void *d
 	struct ox_xwayland_view *xwayland_view = wl_container_of(listener, xwayland_view, request_fullscreen);
 	struct wlr_xwayland_surface *xwayland_surface = xwayland_view->xwayland_surface;
 	wlr_xwayland_surface_set_fullscreen(xwayland_view->xwayland_surface, xwayland_surface->fullscreen);
+	xwayland_view->view.fullscreen = xwayland_surface->fullscreen;
+	view_position_all(xwayland_view->view.server);
 	if (xwayland_view->view.foreign_toplevel_handle) {
 		wlr_foreign_toplevel_handle_v1_set_fullscreen(xwayland_view->view.foreign_toplevel_handle,
 							      xwayland_surface->fullscreen);
@@ -150,16 +153,27 @@ handle_xwayland_surface_map(struct wl_listener *listener, void *data)
 		view->ly = xwayland_view->xwayland_surface->y;
 	}
 
+	view->fullscreen = xwayland_view->xwayland_surface->fullscreen;
 	view_map(view, xwayland_view->xwayland_surface->surface);
 
-	if (xwayland_view->xwayland_surface->title)
-		wlr_foreign_toplevel_handle_v1_set_title(view->foreign_toplevel_handle,
-							 xwayland_view->xwayland_surface->title);
-	if (xwayland_view->xwayland_surface->class)
-		wlr_foreign_toplevel_handle_v1_set_app_id(view->foreign_toplevel_handle,
-							  xwayland_view->xwayland_surface->class);
 	wlr_foreign_toplevel_handle_v1_set_fullscreen(view->foreign_toplevel_handle,
 						      xwayland_view->xwayland_surface->fullscreen);
+}
+
+static void
+handle_xwayland_surface_set_title(struct wl_listener *listener, void *data)
+{
+	struct ox_xwayland_view *xwayland_view = wl_container_of(listener, xwayland_view, set_title);
+	view_update_metadata(&xwayland_view->view);
+	ipc_broadcast(xwayland_view->view.server);
+}
+
+static void
+handle_xwayland_surface_set_class(struct wl_listener *listener, void *data)
+{
+	struct ox_xwayland_view *xwayland_view = wl_container_of(listener, xwayland_view, set_class);
+	view_update_metadata(&xwayland_view->view);
+	ipc_broadcast(xwayland_view->view.server);
 }
 
 static void
@@ -172,6 +186,8 @@ handle_xwayland_surface_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&xwayland_view->dissociate.link);
 	wl_list_remove(&xwayland_view->destroy.link);
 	wl_list_remove(&xwayland_view->request_fullscreen.link);
+	wl_list_remove(&xwayland_view->set_title.link);
+	wl_list_remove(&xwayland_view->set_class.link);
 	xwayland_view->xwayland_surface = NULL;
 
 	view_destroy(view);
@@ -232,4 +248,8 @@ handle_xwayland_surface_new(struct wl_listener *listener, void *data)
 	wl_signal_add(&xwayland_surface->events.destroy, &xwayland_view->destroy);
 	xwayland_view->request_fullscreen.notify = handle_xwayland_surface_request_fullscreen;
 	wl_signal_add(&xwayland_surface->events.request_fullscreen, &xwayland_view->request_fullscreen);
+	xwayland_view->set_title.notify = handle_xwayland_surface_set_title;
+	wl_signal_add(&xwayland_surface->events.set_title, &xwayland_view->set_title);
+	xwayland_view->set_class.notify = handle_xwayland_surface_set_class;
+	wl_signal_add(&xwayland_surface->events.set_class, &xwayland_view->set_class);
 }

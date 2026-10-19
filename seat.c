@@ -11,9 +11,12 @@
 #include "config.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <xkbcommon/xkbcommon.h>
 #include <string.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -38,6 +41,8 @@
 #include <wlr/xwayland.h>
 #endif
 
+#include "ipc.h"
+#include "layer.h"
 #include "orbit.h"
 #include "output.h"
 #include "seat.h"
@@ -271,12 +276,202 @@ handle_virtual_pointer(struct wl_listener *listener, void *data)
 	update_capabilities(seat);
 }
 
+static struct wlr_keyboard *
+seat_primary_keyboard(struct ox_seat *seat)
+{
+	struct ox_keyboard_group *group;
+	wl_list_for_each (group, &seat->keyboard_groups, link) {
+		return &group->wlr_group->keyboard;
+	}
+	return NULL;
+}
+
+/* Turn an XKB layout description ("English (US)") into the short code the
+ * shell expects ("us").  XKB_DEFAULT_LAYOUT, when set, lists the codes in the
+ * same order as the layouts in the keymap, so prefer it. */
+static void
+layout_short_name(const char *name, xkb_layout_index_t index, char *buf, size_t buflen)
+{
+	const char *env = getenv("XKB_DEFAULT_LAYOUT");
+	if (env != NULL && env[0] != '\0') {
+		unsigned i = 0;
+		const char *start = env;
+		while (*start != '\0') {
+			const char *end = strchr(start, ',');
+			size_t len = end != NULL ? (size_t) (end - start) : strlen(start);
+			const char *colon = memchr(start, ':', len);
+			if (colon != NULL) {
+				len = (size_t) (colon - start);
+			}
+			while (len > 0 && (*start == ' ' || *start == '\t')) {
+				start++;
+				len--;
+			}
+			while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+				len--;
+			}
+			if (i == index && len > 0) {
+				snprintf(buf, buflen, "%.*s", (int) len, start);
+				return;
+			}
+			if (end == NULL) {
+				break;
+			}
+			start = end + 1;
+			i++;
+		}
+	}
+
+	/* "English (US)" -> "us". */
+	const char *open = strchr(name, '(');
+	const char *close = open != NULL ? strchr(open, ')') : NULL;
+	if (close != NULL && close > open + 1) {
+		size_t len = (size_t) (close - open - 1);
+		if (len >= buflen) {
+			len = buflen - 1;
+		}
+		for (size_t i = 0; i < len; i++) {
+			buf[i] = (char) tolower((unsigned char) open[1 + i]);
+		}
+		buf[len] = '\0';
+		return;
+	}
+
+	/* Common descriptive names. */
+	static const struct {
+		const char *name;
+		const char *code;
+	} table[] = {
+		{"Russian", "ru"}, {"Ukrainian", "ua"}, {"English", "us"}, {"German", "de"},
+		{"French", "fr"},  {"Spanish", "es"},   {"Italian", "it"}, {"Polish", "pl"},
+		{"Czech", "cz"},   {"Turkish", "tr"},
+	};
+	for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (strcmp(name, table[i].name) == 0) {
+			snprintf(buf, buflen, "%s", table[i].code);
+			return;
+		}
+	}
+
+	size_t len = strlen(name);
+	if (len >= 2) {
+		buf[0] = (char) tolower((unsigned char) name[0]);
+		buf[1] = (char) tolower((unsigned char) name[1]);
+		buf[2] = '\0';
+	} else {
+		snprintf(buf, buflen, "%s", name);
+	}
+}
+
+bool
+seat_layout_name(struct ox_seat *seat, char *buf, size_t buflen)
+{
+	struct wlr_keyboard *keyboard = seat_primary_keyboard(seat);
+	if (keyboard == NULL || keyboard->xkb_state == NULL || keyboard->keymap == NULL) {
+		wlr_log(WLR_DEBUG, "layout: no usable keyboard (kb=%p state=%p keymap=%p)", (void *) keyboard,
+			keyboard != NULL ? (void *) keyboard->xkb_state : NULL,
+			keyboard != NULL ? (void *) keyboard->keymap : NULL);
+		return false;
+	}
+
+	xkb_layout_index_t layout =
+		xkb_state_serialize_layout(keyboard->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+	const char *name = xkb_keymap_layout_get_name(keyboard->keymap, layout);
+	if (name == NULL) {
+		wlr_log(WLR_DEBUG, "layout: no name for index %u", layout);
+		return false;
+	}
+
+	layout_short_name(name, layout, buf, buflen);
+	wlr_log(WLR_DEBUG, "layout: index %u name '%s' short '%s'", layout, name, buf);
+	return true;
+}
+
+static void
+keyboard_switch_layout(struct wlr_keyboard *keyboard, int direction)
+{
+	if (keyboard->xkb_state == NULL || keyboard->keymap == NULL) {
+		return;
+	}
+
+	xkb_layout_index_t layouts = xkb_keymap_num_layouts(keyboard->keymap);
+	wlr_log(WLR_DEBUG, "layout switch: %u layouts", layouts);
+	if (layouts < 2) {
+		return;
+	}
+
+	xkb_layout_index_t current =
+		xkb_state_serialize_layout(keyboard->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+	xkb_layout_index_t next;
+	if (direction >= 0) {
+		next = (current + 1) % layouts;
+	} else {
+		next = (current + layouts - 1) % layouts;
+	}
+
+	xkb_mod_mask_t depressed =
+		xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_DEPRESSED);
+	xkb_mod_mask_t latched = xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_LATCHED);
+	xkb_mod_mask_t locked = xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_LOCKED);
+
+	wlr_log(WLR_DEBUG, "layout switch: current %u next %u", current, next);
+	xkb_state_update_mask(keyboard->xkb_state, depressed, latched, locked, 0, 0, next);
+
+	keyboard->modifiers.depressed = depressed;
+	keyboard->modifiers.latched = latched;
+	keyboard->modifiers.locked = locked;
+	keyboard->modifiers.group = next;
+}
+
+bool
+seat_switch_layout(struct ox_seat *seat, int direction)
+{
+	struct wlr_keyboard *first = NULL;
+	struct ox_keyboard_group *group;
+	wl_list_for_each (group, &seat->keyboard_groups, link) {
+		struct wlr_keyboard *keyboard = &group->wlr_group->keyboard;
+		keyboard_switch_layout(keyboard, direction);
+		if (first == NULL) {
+			first = keyboard;
+		}
+	}
+
+	if (first == NULL) {
+		wlr_log(WLR_DEBUG, "layout switch: no keyboard groups");
+		return false;
+	}
+
+	wlr_seat_set_keyboard(seat->seat, first);
+	wlr_seat_keyboard_notify_modifiers(seat->seat, &first->modifiers);
+	return true;
+}
+
+void
+seat_sync_layout(struct ox_seat *seat)
+{
+	char layout[32];
+	if (!seat_layout_name(seat, layout, sizeof layout)) {
+		return;
+	}
+
+	struct ox_server *server = seat->server;
+	if (server->layout_valid && strcmp(layout, server->layout_name) == 0) {
+		return;
+	}
+
+	snprintf(server->layout_name, sizeof(server->layout_name), "%s", layout);
+	server->layout_valid = true;
+	ipc_broadcast(server);
+}
+
 static void
 handle_modifier_event(struct wlr_keyboard *keyboard, struct ox_seat *seat)
 {
 	seat->modifiers = wlr_keyboard_get_modifiers(keyboard);
 	wlr_seat_set_keyboard(seat->seat, keyboard);
 	wlr_seat_keyboard_notify_modifiers(seat->seat, &keyboard->modifiers);
+
+	seat_sync_layout(seat);
 
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
@@ -516,7 +711,13 @@ ox_keyboard_group_add(struct wlr_keyboard *keyboard, struct ox_seat *seat, bool 
 	}
 
 	ox_group->wlr_group->data = ox_group;
+	wlr_log(WLR_DEBUG, "group: source keymap layouts=%u",
+		keyboard->keymap != NULL ? xkb_keymap_num_layouts(keyboard->keymap) : 0);
 	wlr_keyboard_set_keymap(&ox_group->wlr_group->keyboard, keyboard->keymap);
+	wlr_log(WLR_DEBUG, "group: group keymap layouts=%u",
+		ox_group->wlr_group->keyboard.keymap != NULL
+			? xkb_keymap_num_layouts(ox_group->wlr_group->keyboard.keymap)
+			: 0);
 
 	wlr_keyboard_set_repeat_info(&ox_group->wlr_group->keyboard, keyboard->repeat_info.rate,
 				     keyboard->repeat_info.delay);
@@ -565,6 +766,10 @@ handle_new_keyboard(struct ox_seat *seat, struct wlr_keyboard *keyboard, bool vi
 		xkb_context_unref(context);
 		return;
 	}
+
+	wlr_log(WLR_DEBUG, "new keyboard: XKB_DEFAULT_LAYOUT=%s layouts=%u",
+		getenv("XKB_DEFAULT_LAYOUT") != NULL ? getenv("XKB_DEFAULT_LAYOUT") : "(unset)",
+		xkb_keymap_num_layouts(keymap));
 
 	wlr_keyboard_set_keymap(keyboard, keymap);
 
@@ -826,15 +1031,27 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		double sx, sy;
 		struct wlr_surface *surface = NULL;
-		struct ox_view *view =
-			desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
-		if (view != NULL && view != server->focused) {
-			/* A click on a ring miniature promotes it into the core
-			 * instead of being forwarded to the application. */
-			seat_set_focus(seat, view);
-			seat->swallow_button = true;
-			wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-			return;
+		struct wlr_surface *layer_surface = NULL;
+		struct ox_layer_surface *layer =
+			layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
+
+		if (layer != NULL) {
+			if (layer->layer_surface != NULL &&
+			    layer->layer_surface->current.keyboard_interactive !=
+				    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+				seat_focus_layer(seat, layer->layer_surface);
+			}
+		} else {
+			struct ox_view *view =
+				desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+			if (view != NULL && view != server->focused) {
+				/* A click on a ring miniature promotes it into the core
+				 * instead of being forwarded to the application. */
+				seat_set_focus(seat, view);
+				seat->swallow_button = true;
+				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+				return;
+			}
 		}
 	}
 
@@ -858,12 +1075,21 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 	struct wlr_seat *wlr_seat = seat->seat;
 	struct wlr_surface *surface = NULL;
 
-	struct ox_view *view = desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
-	if (!view) {
-		wlr_seat_pointer_clear_focus(wlr_seat);
-	} else {
-		wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
+	struct wlr_surface *layer_surface = NULL;
+	struct ox_layer_surface *layer =
+		layer_surface_at(seat->server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
+	if (layer != NULL) {
+		wlr_seat_pointer_notify_enter(wlr_seat, layer_surface, sx, sy);
 		wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+	} else {
+		struct ox_view *view =
+			desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+		if (!view) {
+			wlr_seat_pointer_clear_focus(wlr_seat);
+		} else {
+			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
+			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+		}
 	}
 
 	if (dx != 0 || dy != 0) {
@@ -1112,6 +1338,40 @@ seat_create(struct ox_server *server, struct wlr_backend *backend)
 	wl_signal_add(&seat->seat->events.start_drag, &seat->start_drag);
 
 	return seat;
+}
+
+void
+seat_focus_layer(struct ox_seat *seat, struct wlr_layer_surface_v1 *layer_surface)
+{
+	if (layer_surface == NULL || layer_surface->surface == NULL) {
+		return;
+	}
+
+	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat->seat);
+	if (keyboard != NULL) {
+		wlr_seat_keyboard_notify_enter(seat->seat, layer_surface->surface, keyboard->keycodes,
+					       keyboard->num_keycodes, &keyboard->modifiers);
+	} else {
+		wlr_seat_keyboard_notify_enter(seat->seat, layer_surface->surface, NULL, 0, NULL);
+	}
+}
+
+void
+seat_restore_view_focus(struct ox_seat *seat)
+{
+	struct ox_view *view = seat->server->focused;
+	if (view == NULL || view->wlr_surface == NULL) {
+		wlr_seat_keyboard_notify_clear_focus(seat->seat);
+		return;
+	}
+
+	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat->seat);
+	if (keyboard != NULL) {
+		wlr_seat_keyboard_notify_enter(seat->seat, view->wlr_surface, keyboard->keycodes,
+					       keyboard->num_keycodes, &keyboard->modifiers);
+	} else {
+		wlr_seat_keyboard_notify_enter(seat->seat, view->wlr_surface, NULL, 0, NULL);
+	}
 }
 
 void

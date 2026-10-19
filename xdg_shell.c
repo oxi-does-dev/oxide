@@ -15,6 +15,8 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 
+#include "ipc.h"
+#include "layer.h"
 #include "server.h"
 #include "view.h"
 #include "xdg_shell.h"
@@ -223,6 +225,8 @@ handle_xdg_toplevel_request_fullscreen(struct wl_listener *listener, void *data)
 	}
 
 	set_fullscreen(xdg_shell_view, fullscreen);
+	xdg_shell_view->view.fullscreen = fullscreen;
+	view_position_all(xdg_shell_view->view.server);
 }
 
 static void
@@ -252,6 +256,22 @@ handle_xdg_toplevel_map(struct wl_listener *listener, void *data)
 }
 
 static void
+handle_xdg_toplevel_set_title(struct wl_listener *listener, void *data)
+{
+	struct ox_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, set_title);
+	view_update_metadata(&xdg_shell_view->view);
+	ipc_broadcast(xdg_shell_view->view.server);
+}
+
+static void
+handle_xdg_toplevel_set_app_id(struct wl_listener *listener, void *data)
+{
+	struct ox_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, set_app_id);
+	view_update_metadata(&xdg_shell_view->view);
+	ipc_broadcast(xdg_shell_view->view.server);
+}
+
+static void
 handle_xdg_toplevel_initial_commit(struct ox_xdg_shell_view *xdg_shell_view)
 {
 	/* When an xdg_surface performs an initial commit, the compositor must
@@ -261,6 +281,7 @@ handle_xdg_toplevel_initial_commit(struct ox_xdg_shell_view *xdg_shell_view)
 
 	if (xdg_shell_view->xdg_toplevel->requested.fullscreen) {
 		set_fullscreen(xdg_shell_view, true);
+		xdg_shell_view->view.fullscreen = true;
 	} else {
 		view_position(&xdg_shell_view->view);
 	}
@@ -292,6 +313,8 @@ handle_xdg_toplevel_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&xdg_shell_view->unmap.link);
 	wl_list_remove(&xdg_shell_view->destroy.link);
 	wl_list_remove(&xdg_shell_view->request_fullscreen.link);
+	wl_list_remove(&xdg_shell_view->set_title.link);
+	wl_list_remove(&xdg_shell_view->set_app_id.link);
 	xdg_shell_view->xdg_toplevel = NULL;
 
 	view_destroy(view);
@@ -334,6 +357,10 @@ handle_new_xdg_toplevel(struct wl_listener *listener, void *data)
 	wl_signal_add(&toplevel->events.destroy, &xdg_shell_view->destroy);
 	xdg_shell_view->request_fullscreen.notify = handle_xdg_toplevel_request_fullscreen;
 	wl_signal_add(&toplevel->events.request_fullscreen, &xdg_shell_view->request_fullscreen);
+	xdg_shell_view->set_title.notify = handle_xdg_toplevel_set_title;
+	wl_signal_add(&toplevel->events.set_title, &xdg_shell_view->set_title);
+	xdg_shell_view->set_app_id.notify = handle_xdg_toplevel_set_app_id;
+	wl_signal_add(&toplevel->events.set_app_id, &xdg_shell_view->set_app_id);
 
 	toplevel->base->data = xdg_shell_view;
 }
@@ -372,25 +399,32 @@ handle_new_xdg_popup(struct wl_listener *listener, void *data)
 	struct ox_server *server = wl_container_of(listener, server, new_xdg_popup);
 	struct wlr_xdg_popup *wlr_popup = data;
 
-	struct ox_view *view = popup_get_view(wlr_popup);
-	if (view == NULL) {
-		return;
-	}
-
 	struct wlr_scene_tree *parent_scene_tree = NULL;
-	struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(wlr_popup->parent);
-	if (parent == NULL) {
-		return;
-	}
-	switch (parent->role) {
-	case WLR_XDG_SURFACE_ROLE_TOPLEVEL:;
-		parent_scene_tree = view->scene_tree;
-		break;
-	case WLR_XDG_SURFACE_ROLE_POPUP:
-		parent_scene_tree = parent->data;
-		break;
-	case WLR_XDG_SURFACE_ROLE_NONE:
-		break;
+	struct ox_view *view = popup_get_view(wlr_popup);
+
+	if (view != NULL) {
+		struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(wlr_popup->parent);
+		if (parent == NULL) {
+			return;
+		}
+		switch (parent->role) {
+		case WLR_XDG_SURFACE_ROLE_TOPLEVEL:
+			parent_scene_tree = view->scene_tree;
+			break;
+		case WLR_XDG_SURFACE_ROLE_POPUP:
+			parent_scene_tree = parent->data;
+			break;
+		case WLR_XDG_SURFACE_ROLE_NONE:
+			break;
+		}
+	} else {
+		/* Popups of layer-shell surfaces (bar menus, tooltips). */
+		struct wlr_layer_surface_v1 *layer_surface =
+			wlr_layer_surface_v1_try_from_wlr_surface(wlr_popup->parent);
+		struct ox_layer_surface *layer = layer_surface != NULL ? layer_surface->data : NULL;
+		if (layer != NULL && layer->scene != NULL) {
+			parent_scene_tree = layer->scene->tree;
+		}
 	}
 	if (parent_scene_tree == NULL) {
 		return;

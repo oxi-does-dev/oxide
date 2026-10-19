@@ -10,6 +10,8 @@
 #include "server.h"
 #include "view.h"
 
+struct wlr_layer_surface_v1;
+
 #define DEFAULT_XCURSOR "left_ptr"
 #define XCURSOR_SIZE 24
 
@@ -95,6 +97,11 @@ void seat_destroy(struct ox_seat *seat);
 struct ox_view *seat_get_focus(struct ox_seat *seat);
 void seat_set_focus(struct ox_seat *seat, struct ox_view *view);
 void seat_center_cursor(struct ox_seat *seat);
+void seat_focus_layer(struct ox_seat *seat, struct wlr_layer_surface_v1 *layer_surface);
+void seat_restore_view_focus(struct ox_seat *seat);
+bool seat_layout_name(struct ox_seat *seat, char *buf, size_t buflen);
+bool seat_switch_layout(struct ox_seat *seat, int direction);
+void seat_sync_layout(struct ox_seat *seat);
 
 void handle_request_set_shape(struct wl_listener *listener, void *data);
 #endif

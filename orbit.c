@@ -18,7 +18,9 @@
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
 
+#include "ipc.h"
 #include "orbit.h"
+#include "output.h"
 #include "seat.h"
 #include "server.h"
 #include "view.h"
@@ -36,6 +38,7 @@
 
 struct orbit_geom {
 	struct wlr_box usable;
+	struct wlr_box full;
 	struct wlr_box core;
 	double cx, cy;      /* centre of the ring */
 	double ea, eb;      /* ring semi-axes */
@@ -56,9 +59,21 @@ lerp(double *cur, double tgt, double eps, double speed)
 static void
 orbit_geometry(struct ox_server *server, struct orbit_geom *g)
 {
-	wlr_output_layout_get_box(server->output_layout, NULL, &g->usable);
+	/* The layer code keeps the usable area up to date; fall back to the
+	 * full output layout before any surface or output exists. */
+	g->usable = server->usable_box;
+	if (g->usable.width <= 0 || g->usable.height <= 0) {
+		wlr_output_layout_get_box(server->output_layout, NULL, &g->usable);
+	}
 	if (g->usable.width <= 0 || g->usable.height <= 0) {
 		g->usable = (struct wlr_box){.x = 0, .y = 0, .width = 1280, .height = 720};
+	}
+
+	/* Fullscreen windows cover everything, including panels. */
+	g->full = g->usable;
+	wlr_output_layout_get_box(server->output_layout, NULL, &g->full);
+	if (g->full.width <= 0 || g->full.height <= 0) {
+		g->full = g->usable;
 	}
 
 	if (server->focus_mode) {
@@ -144,7 +159,7 @@ orbit_update_z(struct ox_server *server)
 		if (view->tgt_opacity <= 0.01) {
 			continue;
 		}
-		double key = (view == server->focused) ? 0.0 : sin(view->tgt_angle);
+		double key = view->fullscreen ? -1.0 : (view == server->focused ? 0.0 : sin(view->tgt_angle));
 		if (n >= ORBIT_MAX_SATS + 1) {
 			break;
 		}
@@ -231,6 +246,14 @@ orbit_tick(void *data)
 	orbit_update_z(server);
 
 	if (active) {
+		/* Scene damage alone does not keep the output clock running:
+		 * request a frame for every animation tick. */
+		struct ox_output *output;
+		wl_list_for_each (output, &server->outputs, link) {
+			if (output->wlr_output->enabled) {
+				wlr_output_schedule_frame(output->wlr_output);
+			}
+		}
 		wl_event_source_timer_update(server->orbit_timer, TICK_MS);
 	}
 	return 0;
@@ -243,9 +266,17 @@ orbit_init(struct ox_server *server)
 	server->focus_mode = false;
 	server->axis_accum = 0.0;
 
+	/* Layer-shell trees are created in stacking order around the window
+	 * tree: background and bottom below windows, top and overlay above. */
+	server->layer_background_tree = wlr_scene_tree_create(&server->scene->tree);
+	server->layer_bottom_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->window_tree = wlr_scene_tree_create(&server->scene->tree);
-	if (server->window_tree == NULL) {
-		wlr_log(WLR_ERROR, "Failed to create the window scene tree");
+	server->layer_top_tree = wlr_scene_tree_create(&server->scene->tree);
+	server->layer_overlay_tree = wlr_scene_tree_create(&server->scene->tree);
+	if (server->layer_background_tree == NULL || server->layer_bottom_tree == NULL ||
+	    server->window_tree == NULL || server->layer_top_tree == NULL ||
+	    server->layer_overlay_tree == NULL) {
+		wlr_log(WLR_ERROR, "Failed to create the scene trees");
 		return;
 	}
 
@@ -304,7 +335,6 @@ orbit_place_view(struct ox_view *view)
 	struct ox_server *server = view->server;
 	struct orbit_geom g;
 	orbit_geometry(server, &g);
-	server->usable_box = g.usable;
 	server->core_box = g.core;
 	view_set_core(view, g.core.x, g.core.y, g.core.width, g.core.height, server->focus_mode);
 }
@@ -336,11 +366,12 @@ orbit_arrange(struct ox_server *server)
 
 	if (server->focused != NULL && view_is_managed(server->focused) && server->focused->on_stage) {
 		struct ox_view *focused = server->focused;
-		view_set_core(focused, g.core.x, g.core.y, g.core.width, g.core.height,
-			      server->focus_mode);
+		struct wlr_box box = focused->fullscreen ? g.full : g.core;
+		bool maximized = focused->fullscreen ? false : server->focus_mode;
+		view_set_core(focused, box.x, box.y, box.width, box.height, maximized);
 		focused->in_ring = false;
-		focused->tgt_x = g.core.x + g.core.width / 2.0;
-		focused->tgt_y = g.core.y + g.core.height / 2.0;
+		focused->tgt_x = box.x + box.width / 2.0;
+		focused->tgt_y = box.y + box.height / 2.0;
 		focused->tgt_scale = 1.0;
 		focused->tgt_opacity = 1.0;
 		if (focused->scene_tree != NULL) {
@@ -351,6 +382,19 @@ orbit_arrange(struct ox_server *server)
 	int i = 0;
 	wl_list_for_each (view, &server->views, link) {
 		if (view == server->focused || !view_is_managed(view) || !view->on_stage) {
+			continue;
+		}
+
+		if (view->fullscreen) {
+			view_set_core(view, g.full.x, g.full.y, g.full.width, g.full.height, false);
+			if (view->scene_tree != NULL) {
+				wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+			}
+			view->in_ring = false;
+			view->tgt_x = g.full.x + g.full.width / 2.0;
+			view->tgt_y = g.full.y + g.full.height / 2.0;
+			view->tgt_scale = 1.0;
+			view->tgt_opacity = 1.0;
 			continue;
 		}
 
@@ -389,6 +433,7 @@ orbit_arrange(struct ox_server *server)
 
 	orbit_update_z(server);
 	orbit_kick(server);
+	ipc_broadcast(server);
 }
 
 void

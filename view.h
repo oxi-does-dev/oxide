@@ -24,6 +24,7 @@ enum ox_view_type {
 struct ox_view {
 	struct ox_server *server;
 	struct wl_list link; // server::views
+	uint32_t id;
 	struct wlr_surface *wlr_surface;
 	struct wlr_scene_tree *scene_tree;
 
@@ -39,6 +40,7 @@ struct ox_view {
 	double anim_angle, tgt_angle;
 	bool in_ring;
 	bool on_stage;
+	bool fullscreen;
 	int conf_w, conf_h;
 	bool conf_max;
 	struct wl_listener surface_commit;
@@ -64,6 +66,8 @@ struct ox_view_impl {
 };
 
 char *view_get_title(struct ox_view *view);
+char *view_get_app_id(struct ox_view *view);
+void view_update_metadata(struct ox_view *view);
 bool view_is_primary(struct ox_view *view);
 bool view_is_transient_for(struct ox_view *child, struct ox_view *parent);
 bool view_is_managed(struct ox_view *view);

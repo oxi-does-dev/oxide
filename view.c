@@ -22,6 +22,7 @@
 #include "seat.h"
 #include "server.h"
 #include "view.h"
+#include "xdg_shell.h"
 #if OXIDE_HAS_XWAYLAND
 #include "xwayland.h"
 #endif
@@ -34,6 +35,46 @@ view_get_title(struct ox_view *view)
 		return NULL;
 	}
 	return strndup(title, strlen(title));
+}
+
+char *
+view_get_app_id(struct ox_view *view)
+{
+	const char *app_id = NULL;
+
+	if (view->type == OXIDE_XDG_SHELL_VIEW) {
+		struct ox_xdg_shell_view *xdg_shell_view = (struct ox_xdg_shell_view *) view;
+		app_id = xdg_shell_view->xdg_toplevel->app_id;
+	}
+#if OXIDE_HAS_XWAYLAND
+	else if (view->type == OXIDE_XWAYLAND_VIEW) {
+		struct ox_xwayland_view *xwayland_view = (struct ox_xwayland_view *) view;
+		app_id = xwayland_view->xwayland_surface->class;
+	}
+#endif
+	if (app_id == NULL) {
+		return NULL;
+	}
+	return strndup(app_id, strlen(app_id));
+}
+
+void
+view_update_metadata(struct ox_view *view)
+{
+	if (view->foreign_toplevel_handle == NULL) {
+		return;
+	}
+
+	char *title = view_get_title(view);
+	char *app_id = view_get_app_id(view);
+
+	wlr_foreign_toplevel_handle_v1_set_title(view->foreign_toplevel_handle,
+						 title != NULL ? title : "");
+	wlr_foreign_toplevel_handle_v1_set_app_id(view->foreign_toplevel_handle,
+						  app_id != NULL ? app_id : "");
+
+	free(title);
+	free(app_id);
 }
 
 bool
@@ -217,6 +258,8 @@ view_map(struct ox_view *view, struct wlr_surface *surface)
 	view->request_close.notify = handle_surface_request_close;
 	wl_signal_add(&view->foreign_toplevel_handle->events.request_close, &view->request_close);
 
+	view_update_metadata(view);
+
 	seat_set_focus(server->seat, view);
 	return;
 
@@ -258,6 +301,7 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->server = server;
 	view->type = type;
 	view->impl = impl;
+	view->id = ++server->next_view_id;
 }
 
 struct ox_view *

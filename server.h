@@ -30,6 +30,15 @@ struct ox_server {
 	/* Head is the focused view, the rest follow the ring order. */
 	struct wl_list views;
 
+	/* Layer shell (see layer.c). */
+	struct wlr_layer_shell_v1 *layer_shell;
+	struct wl_list layers; // ox_layer_surface::link
+	struct wl_listener new_layer_surface;
+	struct wlr_scene_tree *layer_background_tree;
+	struct wlr_scene_tree *layer_bottom_tree;
+	struct wlr_scene_tree *layer_top_tree;
+	struct wlr_scene_tree *layer_overlay_tree;
+
 	/* Orbit window model (see orbit.c). */
 	struct wlr_scene_tree *window_tree;
 	struct ox_view *focused;
@@ -38,6 +47,14 @@ struct ox_server {
 	double axis_accum;
 	struct wlr_box usable_box;
 	struct wlr_box core_box;
+
+	/* IPC: `oxide msg` (see ipc.c). */
+	struct wl_event_source *ipc_source;
+	struct wl_list ipc_clients;
+	char ipc_path[108];
+	char layout_name[32];
+	bool layout_valid;
+	uint32_t next_view_id;
 
 	struct wlr_backend *backend;
 	struct wlr_renderer *renderer;

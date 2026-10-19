@@ -94,6 +94,8 @@ endif
 oxide_sources = [
   'oxide.c',
   'idle_inhibit_v1.c',
+  'ipc.c',
+  'layer.c',
   'orbit.c',
   'output.c',
   'seat.c',

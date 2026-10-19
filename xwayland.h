@@ -15,6 +15,8 @@ struct ox_xwayland_view {
 	struct wl_listener unmap;
 	struct wl_listener map;
 	struct wl_listener request_fullscreen;
+	struct wl_listener set_title;
+	struct wl_listener set_class;
 };
 
 struct ox_xwayland_view *xwayland_view_from_view(struct ox_view *view);
