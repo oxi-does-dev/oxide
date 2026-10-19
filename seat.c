@@ -1175,23 +1175,27 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 		return;
 	}
 
+	/* Only floating windows can be moved or resized: a window in its strip
+	 * frame is pinned to the frame and never overlaps its neighbours. */
+	if (!view->floating) {
+		return;
+	}
+
 	if (view != server->focused) {
 		seat_set_focus(seat, view);
 	}
 
-	/* Moving a fullscreen window detaches it from fullscreen first. */
+	/* Dragging a fullscreen float drops fullscreen first. */
 	if (view->fullscreen) {
 		view_set_fullscreen(view, false);
 	}
 
-	int w = view->conf_w > 0 ? view->conf_w : server->usable_box.width;
-	int h = view->conf_h > 0 ? view->conf_h : server->usable_box.height;
-	struct wlr_box box = {
-		.x = view->lx,
-		.y = view->ly,
-		.width = w,
-		.height = h,
-	};
+	struct wlr_box box = view->float_box;
+	if (box.width <= 0 || box.height <= 0) {
+		int w = view->conf_w > 0 ? view->conf_w : server->usable_box.width;
+		int h = view->conf_h > 0 ? view->conf_h : server->usable_box.height;
+		box = (struct wlr_box){.x = view->lx, .y = view->ly, .width = w, .height = h};
+	}
 
 	seat->grab_mode = (button == BTN_RIGHT) ? OX_GRAB_RESIZE : OX_GRAB_MOVE;
 	seat->grab_view = view;
@@ -1326,7 +1330,7 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 			if (layer == NULL) {
 				view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
 			}
-			if (view != NULL && view_is_managed(view)) {
+			if (view != NULL && view_is_managed(view) && view->floating) {
 				seat_begin_grab(seat, view, event->button);
 				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 				return;

@@ -30,7 +30,8 @@ to the focused frame. *Super+F* toggles true fullscreen (covering layer-shell
 panels), *Super+C* puts the window back into its frame, and
 *Super+Alt+Space* toggles floating, where *Super+Left mouse button* drags the
 window and *Super+Right mouse button* resizes it from the nearest corner;
-floating is the only state in which windows may overlap.
+floating is the only state in which windows may overlap. A window in its
+frame cannot be moved or resized — it stays pinned to the frame.
 
 Each window is automatically bound to *Super+1*..*Super+9* by its frame
 number; closing a frame renumbers the remaining automatic bindings, while
