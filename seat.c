@@ -541,10 +541,17 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
 	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
 
-	/* Super+Alt+<letter>: bind the focused window to a slot, switch to the
-	 * window bound to it, or unbind it.  Super+Alt+Space toggles floating. */
+	/* Assigned window combos (Super+Alt+Z → combo) shadow the built-in
+	 * bindings: Super+3 switches to the window bound to it. */
+	if (sitoa_slot_press(server, keycode, modifiers)) {
+		return true;
+	}
+
+	/* Super+Alt+Z arms the assignment mode (the next Super-combo binds
+	 * the focused window); Super+Alt+Space toggles floating. */
 	if (alt) {
-		if (sitoa_slot_key(server, keycode)) {
+		if (keycode == KEY_Z && !shift && !ctrl) {
+			sitoa_arm_assignment(server);
 			return true;
 		}
 		if (keycode == KEY_SPACE) {
@@ -750,7 +757,12 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 			seat->logo_held = false;
 			seat->logo_tap = false;
 			if (tap) {
-				ox_signal("launcher");
+				if (seat->server->assign_armed) {
+					/* A bare Super tap cancels waiting. */
+					sitoa_disarm_assignment(seat->server, "assign-off");
+				} else {
+					ox_signal("launcher");
+				}
 			}
 		}
 	} else if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -758,7 +770,12 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 	}
 
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
+		/* Assignment mode swallows the next Super-combo. */
+		if (sitoa_assign_key(seat->server, event->keycode, modifiers)) {
+			handled = true;
+		} else {
+			handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
+		}
 	}
 
 	if (!handled) {
@@ -1281,6 +1298,8 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		seat->logo_tap = false;
+		/* A click is an explicit leave-the-mode gesture. */
+		sitoa_disarm_assignment(server, "assign-off");
 	}
 
 	/* The grid is modal: a click picks a thumbnail, nothing is forwarded

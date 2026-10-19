@@ -286,6 +286,8 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 	buf_json_string(b, layout);
 	buf_puts(b, ",\"mode\":\"sitoa\",\"overview\":");
 	buf_puts(b, server->overview ? "true" : "false");
+	buf_puts(b, ",\"assigning\":");
+	buf_puts(b, server->assign_armed ? "true" : "false");
 	buf_puts(b, ",\"windows\":[");
 
 	bool first = true;
@@ -314,9 +316,10 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		buf_puts(b, ",\"fullscreen\":");
 		buf_puts(b, view->fullscreen ? "true" : "false");
 		buf_puts(b, ",\"slot\":");
-		char slot = sitoa_slot_letter(view->slot);
-		if (slot != '\0') {
-			buf_printf(b, "\"%c\"", slot);
+		char slot[64];
+		sitoa_slot_label(view, slot, sizeof(slot));
+		if (slot[0] != '\0') {
+			buf_json_string(b, slot);
 		} else {
 			buf_puts(b, "null");
 		}

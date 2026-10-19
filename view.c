@@ -210,6 +210,7 @@ view_unmap(struct ox_view *view)
 	}
 
 	view->on_stage = false;
+	sitoa_view_unmapped(view);
 
 	if (server->focused == view) {
 		server->focused = NULL;
@@ -320,7 +321,10 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->type = type;
 	view->impl = impl;
 	view->id = ++server->next_view_id;
-	view->slot = -1;
+	wl_list_init(&view->strip_link);
+	view->slot = 0;
+	view->slot_mods = 0;
+	view->slot_auto = false;
 	view->overview_scale = 1.0;
 	view->floating = false;
 	view->fullscreen = false;

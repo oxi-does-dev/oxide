@@ -38,10 +38,18 @@ struct ox_server {
 	struct wlr_scene_tree *layer_top_tree;
 	struct wlr_scene_tree *layer_overlay_tree;
 
-	/* Sitoa window model (see sitoa.c). */
+	/* Sitoa window model (see sitoa.c): the cassette strip. */
 	struct wlr_scene_tree *window_tree;
 	struct wlr_scene_tree *fullscreen_tree;
 	struct ox_view *focused;
+	struct wl_list strip; // ox_view::strip_link, creation order
+	/* Current horizontal scroll of the strip in layout pixels. */
+	double strip_offset;
+	struct wl_event_source *strip_timer;
+	/* Super+Alt+Z armed "assign a combo" mode. */
+	bool assign_armed;
+	struct ox_view *assign_view;
+	struct wl_event_source *assign_timer;
 	bool overview;
 	struct ox_view *overview_sel;
 	double axis_accum;

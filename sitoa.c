@@ -1,5 +1,10 @@
 /*
- * Oxide: Sitoa window model ("to bind" in Finnish).
+ * Oxide: Sitoa window model — the cassette.
+ *
+ * Windows are frames on a horizontal strip, each one the size of the
+ * usable area, so neighbours never overlap.  Switching focus slides the
+ * strip sideways; a new window opens as its own new frame and the strip
+ * slides to it, like advancing a film.
  *
  * Copyright (C) 2026
  *
@@ -12,7 +17,10 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <wayland-server-core.h>
+#include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
@@ -22,37 +30,89 @@
 #include "ipc.h"
 #include "seat.h"
 #include "server.h"
+#include "util.h"
 #include "sitoa.h"
 #include "view.h"
 
-#define OVERVIEW_MARGIN 24      /* space around the thumbnail grid */
-#define OVERVIEW_GAP 16         /* space between thumbnails */
-#define OVERVIEW_OTHER_SCALE 0.90 /* unselected thumbnails are slightly smaller */
+#define STRIP_TICK_MS 16     /* slide animation timer */
+#define STRIP_SPEED 0.22     /* easing per tick */
+#define OVERVIEW_MARGIN 24   /* space around the thumbnail grid */
+#define OVERVIEW_GAP 16      /* space between thumbnails */
+#define OVERVIEW_OTHER_SCALE 0.90
+#define ASSIGN_TIMEOUT_MS 2500
 
-/* The physical letter keys that can hold a window (Super+Alt+<letter>).
- * Keycodes, not keysyms: the binding is the same key in us and ru. */
-static const uint32_t slot_keys[SITOA_SLOTS] = {
+#define MOD_MASK (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)
+
+static struct ox_view *slot_owner(struct ox_server *server, uint32_t mods, uint32_t keycode);
+static void overview_layout(struct ox_server *server);
+
+/* The physical letter keys, for human-readable slot labels. */
+static const uint32_t letter_keys[SITOA_SLOTS] = {
 	KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
 	KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
 	KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
 };
 
-static bool
-slot_from_keycode(uint32_t keycode, int *slot)
+static const char *
+key_name(uint32_t keycode)
 {
+	static char buf[16];
+
+	switch (keycode) {
+	case KEY_1: return "1";
+	case KEY_2: return "2";
+	case KEY_3: return "3";
+	case KEY_4: return "4";
+	case KEY_5: return "5";
+	case KEY_6: return "6";
+	case KEY_7: return "7";
+	case KEY_8: return "8";
+	case KEY_9: return "9";
+	case KEY_0: return "0";
+	case KEY_SPACE: return "Space";
+	case KEY_ESC: return "Esc";
+	case KEY_TAB: return "Tab";
+	case KEY_ENTER: case KEY_KPENTER: return "Enter";
+	case KEY_UP: return "Up";
+	case KEY_DOWN: return "Down";
+	case KEY_LEFT: return "Left";
+	case KEY_RIGHT: return "Right";
+	case KEY_HOME: return "Home";
+	case KEY_END: return "End";
+	case KEY_PAGEUP: return "PgUp";
+	case KEY_PAGEDOWN: return "PgDn";
+	}
 	for (int i = 0; i < SITOA_SLOTS; i++) {
-		if (slot_keys[i] == keycode) {
-			*slot = i;
-			return true;
+		if (letter_keys[i] == keycode) {
+			buf[0] = (char) ('a' + i);
+			buf[1] = '\0';
+			return buf;
 		}
 	}
-	return false;
+	snprintf(buf, sizeof(buf), "key%u", keycode);
+	return buf;
 }
 
-char
-sitoa_slot_letter(int slot)
+void
+sitoa_slot_label(struct ox_view *view, char *out, size_t len)
 {
-	return (slot >= 0 && slot < SITOA_SLOTS) ? (char) ('a' + slot) : '\0';
+	if (out == NULL || len == 0) {
+		return;
+	}
+	out[0] = '\0';
+	if (view == NULL || view->slot == 0) {
+		return;
+	}
+
+	char *p = out;
+	const char *end = out + len;
+	uint32_t mods = view->slot_mods;
+	if ((mods & WLR_MODIFIER_LOGO) != 0)  p = stpcpy(p, "Super+");
+	if ((mods & WLR_MODIFIER_CTRL) != 0)  p = stpcpy(p, "Ctrl+");
+	if ((mods & WLR_MODIFIER_ALT) != 0)   p = stpcpy(p, "Alt+");
+	if ((mods & WLR_MODIFIER_SHIFT) != 0) p = stpcpy(p, "Shift+");
+
+	snprintf(p, (size_t) (end - p), "%s", key_name(view->slot));
 }
 
 /* The layer code keeps the usable area up to date; fall back to the full
@@ -76,8 +136,7 @@ sitoa_geometry(struct ox_server *server, struct wlr_box *usable, struct wlr_box 
 }
 
 /* Scale every surface buffer inside a view (including subsurfaces and
- * popups) to |scale| and apply the view opacity.  A scale of 1 restores the
- * natural size. */
+ * popups) to |scale|; a scale of 1 restores the natural size. */
 static void
 apply_node_scale(struct wlr_scene_node *node, double scale, double opacity)
 {
@@ -115,7 +174,7 @@ count_views(struct ox_server *server)
 {
 	int count = 0;
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (view_visible(view)) {
 			count++;
 		}
@@ -127,7 +186,7 @@ static struct ox_view *
 first_visible(struct ox_server *server)
 {
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (view_visible(view)) {
 			return view;
 		}
@@ -144,6 +203,27 @@ current_view(struct ox_server *server)
 	return server->focused;
 }
 
+static int
+strip_index(struct ox_server *server, struct ox_view *view)
+{
+	int i = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v == view) {
+			return i;
+		}
+		i++;
+	}
+	return -1;
+}
+
+/* Scene position of frame |i| taking the strip scroll offset into account. */
+static int
+frame_scene_x(struct ox_server *server, int i, const struct wlr_box *usable)
+{
+	return usable->x + (int) nearbyint((double) i * usable->width - server->strip_offset);
+}
+
 static void
 reparent(struct ox_view *view, struct wlr_scene_tree *parent)
 {
@@ -152,18 +232,62 @@ reparent(struct ox_view *view, struct wlr_scene_tree *parent)
 	}
 }
 
+/* Translate a view to its current place: fullscreen covers the output,
+ * floating keeps its own box (the deliberate exception), everything else
+ * rides the strip at full usable size.  With |configure| the client is
+ * reconfigured too; animation ticks call it with false. */
+static void
+apply_view(struct ox_server *server, struct ox_view *view, bool configure)
+{
+	struct wlr_box usable, full;
+	sitoa_geometry(server, &usable, &full);
+
+	struct wlr_box box = usable;
+	bool maximized = true;
+	if (view->fullscreen) {
+		box = full;
+		maximized = false;
+	} else if (view->floating) {
+		box = view->float_box;
+		maximized = false;
+	}
+
+	if (configure && box.width > 0 && box.height > 0) {
+		view_set_core(view, box.x, box.y, box.width, box.height, maximized);
+	}
+
+	struct wlr_scene_tree *parent =
+		(view->fullscreen && view == server->focused) ? server->fullscreen_tree : server->window_tree;
+	reparent(view, parent);
+	wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+
+	if (view->fullscreen) {
+		wlr_scene_node_set_position(&view->scene_tree->node, full.x, full.y);
+	} else if (view->floating) {
+		wlr_scene_node_set_position(&view->scene_tree->node, view->float_box.x, view->float_box.y);
+	} else {
+		int i = strip_index(server, view);
+		int x = (i >= 0) ? frame_scene_x(server, i, &usable) : usable.x;
+		wlr_scene_node_set_position(&view->scene_tree->node, x, usable.y);
+	}
+	apply_node_scale(&view->scene_tree->node, 1.0, 1.0);
+}
+
 void
 sitoa_init(struct ox_server *server)
 {
+	wl_list_init(&server->strip);
+	server->strip_offset = 0.0;
+	server->strip_timer = NULL;
+	server->assign_armed = false;
+	server->assign_view = NULL;
+	server->assign_timer = NULL;
 	server->focused = NULL;
 	server->overview = false;
 	server->overview_sel = NULL;
 	server->axis_accum = 0.0;
 
-	/* Layer-shell trees are created in stacking order around the window
-	 * tree: background and bottom below windows, top above them, then the
-	 * tree used by a focused fullscreen window (which must cover panels),
-	 * and overlay above everything. */
+	/* Layer-shell trees in stacking order around the strip tree. */
 	server->layer_background_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->layer_bottom_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->window_tree = wlr_scene_tree_create(&server->scene->tree);
@@ -180,16 +304,52 @@ sitoa_init(struct ox_server *server)
 void
 sitoa_destroy(struct ox_server *server)
 {
-	(void) server;
+	if (server->strip_timer != NULL) {
+		wl_event_source_remove(server->strip_timer);
+		server->strip_timer = NULL;
+	}
+	if (server->assign_timer != NULL) {
+		wl_event_source_remove(server->assign_timer);
+		server->assign_timer = NULL;
+	}
 }
 
 void
 sitoa_view_mapped(struct ox_view *view)
 {
+	struct ox_server *server = view->server;
+
 	view->on_stage = true;
 	if (view->scene_tree != NULL) {
 		wlr_scene_node_set_enabled(&view->scene_tree->node, true);
 	}
+
+	/* The new window opens as its own new frame at the end of the strip. */
+	wl_list_init(&view->strip_link);
+	wl_list_insert(server->strip.prev, &view->strip_link);
+
+	/* Auto-assign a Super+<digit> combo: the frame number if it is
+	 * still free, otherwise the first free digit. */
+	int idx = strip_index(server, view);
+	uint32_t chosen = 0;
+	uint32_t preferred = (idx >= 0 && idx < 9) ? KEY_1 + (uint32_t) idx : 0;
+	if (preferred != 0 && slot_owner(server, WLR_MODIFIER_LOGO, preferred) == NULL) {
+		chosen = preferred;
+	} else {
+		for (int d = 0; d < 9; d++) {
+			uint32_t key = KEY_1 + (uint32_t) d;
+			if (slot_owner(server, WLR_MODIFIER_LOGO, key) == NULL) {
+				chosen = key;
+				break;
+			}
+		}
+	}
+	if (chosen != 0) {
+		view->slot = (int) chosen;
+		view->slot_mods = WLR_MODIFIER_LOGO;
+		view->slot_auto = true;
+	}
+
 	sitoa_place_view(view);
 }
 
@@ -215,119 +375,273 @@ sitoa_place_view(struct ox_view *view)
 
 	view_set_core(view, box.x, box.y, box.width, box.height, maximized);
 	if (view->scene_tree != NULL) {
-		wlr_scene_node_set_position(&view->scene_tree->node, box.x, box.y);
+		if (view->floating || view->fullscreen) {
+			wlr_scene_node_set_position(&view->scene_tree->node, box.x, box.y);
+		} else {
+			/* On the initial commit the view is not on the strip
+			 * yet; it will become the last frame. */
+			int i = strip_index(server, view);
+			if (i < 0) {
+				i = wl_list_length(&server->strip);
+			}
+			wlr_scene_node_set_position(&view->scene_tree->node,
+						    frame_scene_x(server, i, &usable), usable.y);
+		}
 		apply_node_scale(&view->scene_tree->node, 1.0, 1.0);
 	}
 }
 
-/* Lay every window out as a live thumbnail in the overview grid. */
-static void
-overview_layout(struct ox_server *server)
+/* ── The strip slide ───────────────────────────────────────────────────── */
+
+static int
+strip_tick(void *data)
 {
+	struct ox_server *server = data;
 	struct wlr_box usable, full;
 	sitoa_geometry(server, &usable, &full);
 
-	int n = count_views(server);
-	if (n == 0) {
-		server->overview = false;
-		server->overview_sel = NULL;
+	int idx = strip_index(server, server->focused);
+	double target = (idx > 0) ? (double) idx * usable.width : 0.0;
+
+	if (fabs(target - server->strip_offset) < 1.0) {
+		server->strip_offset = target;
+	} else {
+		server->strip_offset += (target - server->strip_offset) * STRIP_SPEED;
+	}
+
+	struct ox_view *view;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (!view_visible(view) || view->floating || view->fullscreen) {
+			continue;
+		}
+		int i = strip_index(server, view);
+		wlr_scene_node_set_position(&view->scene_tree->node,
+					    frame_scene_x(server, i, &usable), usable.y);
+	}
+
+	if (idx >= 0 && fabs(target - server->strip_offset) < 1.0) {
+		server->strip_offset = target;
+		wlr_log(WLR_DEBUG, "sitoa: slide settled at %.0f (frame %d)", server->strip_offset, idx);
+		return 0; /* settled; the source stays for the next slide */
+	}
+	wl_event_source_timer_update(server->strip_timer, STRIP_TICK_MS);
+	return 0;
+}
+
+static void
+strip_slide_start(struct ox_server *server)
+{
+	struct wlr_box usable, full;
+	sitoa_geometry(server, &usable, &full);
+	int idx = strip_index(server, server->focused);
+	double target = (idx > 0) ? (double) idx * usable.width : 0.0;
+
+	if (idx < 0 || fabs(target - server->strip_offset) < 0.5) {
 		return;
 	}
 
-	struct ox_view *sel = server->overview_sel;
-	if (sel == NULL || !view_visible(sel)) {
-		sel = server->focused;
+	if (server->strip_timer == NULL) {
+		struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
+		server->strip_timer = wl_event_loop_add_timer(loop, strip_tick, server);
+		if (server->strip_timer == NULL) {
+			server->strip_offset = target;
+			return;
+		}
 	}
-	if (sel == NULL || !view_visible(sel)) {
-		sel = first_visible(server);
-	}
-	server->overview_sel = sel;
+	wl_event_source_timer_update(server->strip_timer, STRIP_TICK_MS);
+}
 
-	int cols = (int) ceil(sqrt((double) n));
-	if (cols < 1) {
-		cols = 1;
-	}
-	if (cols > n) {
-		cols = n;
-	}
-	int rows = (n + cols - 1) / cols;
+/* ── Assignments (Super+Alt+Z → combo) ─────────────────────────────────── */
 
-	int margin = OVERVIEW_MARGIN;
-	int gap = OVERVIEW_GAP;
-	int cell_w = (usable.width - 2 * margin - gap * (cols - 1)) / cols;
-	int cell_h = (usable.height - 2 * margin - gap * (rows - 1)) / rows;
-	if (cell_w < 32 || cell_h < 32) {
-		margin = 0;
-		gap = 0;
-		cell_w = usable.width / cols;
-		cell_h = usable.height / rows;
-	}
-	if (cell_w < 1) {
-		cell_w = 1;
-	}
-	if (cell_h < 1) {
-		cell_h = 1;
-	}
+static bool
+slot_own(struct ox_view *view, uint32_t mods, uint32_t keycode)
+{
+	return view->slot != 0 && view->slot == (int) keycode && view->slot_mods == mods;
+}
 
-	int grid_w = cols * cell_w + gap * (cols - 1);
-	int grid_h = rows * cell_h + gap * (rows - 1);
-	int grid_x = usable.x + (usable.width - grid_w) / 2;
-	int grid_y = usable.y + (usable.height - grid_h) / 2;
+static struct ox_view *
+slot_owner(struct ox_server *server, uint32_t mods, uint32_t keycode)
+{
+	struct ox_view *view;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (slot_own(view, mods, keycode)) {
+			return view;
+		}
+	}
+	return NULL;
+}
 
+void
+sitoa_strip_renumber(struct ox_server *server)
+{
 	int i = 0;
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
-		if (!view_visible(view)) {
-			continue;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		int want = i + 1;
+		uint32_t key = (want >= 1 && want <= 9) ? KEY_1 + want - 1 : 0;
+		if (view->slot_auto && key != 0 && view->slot != (int) key &&
+		    slot_owner(server, WLR_MODIFIER_LOGO, key) == NULL) {
+			view->slot = (int) key;
+			view->slot_mods = WLR_MODIFIER_LOGO;
 		}
-
-		int col = i % cols;
-		int row = i / cols;
-		int cell_x = grid_x + col * (cell_w + gap);
-		int cell_y = grid_y + row * (cell_h + gap);
-
-		int vw = view->conf_w > 0 ? view->conf_w : cell_w;
-		int vh = view->conf_h > 0 ? view->conf_h : cell_h;
-		double scale = fmin((double) cell_w / vw, (double) cell_h / vh);
-		if (scale > 1.0) {
-			scale = 1.0;
-		}
-		if (view != sel) {
-			scale *= OVERVIEW_OTHER_SCALE;
-		}
-		if (scale < 0.01) {
-			scale = 0.01;
-		}
-
-		int dw = (int) lround(vw * scale);
-		int dh = (int) lround(vh * scale);
-		int x = cell_x + (cell_w - dw) / 2;
-		int y = cell_y + (cell_h - dh) / 2;
-
-		/* Even a focused fullscreen window lives in the normal tree
-		 * while the grid is open, so the panel stays visible. */
-		reparent(view, server->window_tree);
-		wlr_scene_node_set_enabled(&view->scene_tree->node, true);
-		wlr_scene_node_set_position(&view->scene_tree->node, x, y);
-		apply_node_scale(&view->scene_tree->node, scale, 1.0);
-
-		view->overview_box = (struct wlr_box){.x = x, .y = y, .width = dw, .height = dh};
-		view->overview_scale = scale;
 		i++;
 	}
+}
 
-	/* Raise oldest first; the focused window ends up below the selection. */
-	wl_list_for_each_reverse (view, &server->views, link) {
-		if (view_visible(view)) {
-			wlr_scene_node_raise_to_top(&view->scene_tree->node);
+/* Called by view_unmap: the frame leaves the strip at once. */
+void
+sitoa_view_unmapped(struct ox_view *view)
+{
+	wl_list_remove(&view->strip_link);
+	wl_list_init(&view->strip_link);
+	sitoa_strip_renumber(view->server);
+}
+
+void
+sitoa_disarm_assignment(struct ox_server *server, const char *signal_word)
+{
+	if (!server->assign_armed) {
+		return;
+	}
+	server->assign_armed = false;
+	server->assign_view = NULL;
+	if (signal_word != NULL) {
+		ox_signal(signal_word);
+		if (strcmp(signal_word, "assigned") == 0) {
+			sitoa_arrange(server); /* broadcasts the new slot state */
+		} else {
+			ipc_broadcast(server);
 		}
 	}
-	if (sel != NULL && sel->scene_tree != NULL) {
-		wlr_scene_node_raise_to_top(&sel->scene_tree->node);
+}
+
+static int
+assign_timeout(void *data)
+{
+	sitoa_disarm_assignment((struct ox_server *) data, "assign-off");
+	return 0;
+}
+
+void
+sitoa_arm_assignment(struct ox_server *server)
+{
+	if (server->assign_armed) {
+		/* The chord pressed again cancels the mode. */
+		sitoa_disarm_assignment(server, "assign-off");
+		return;
+	}
+	if (current_view(server) == NULL) {
+		return;
 	}
 
-	wlr_log(WLR_DEBUG, "overview: %d windows, %d cols, cell %dx%d", n, cols, cell_w, cell_h);
+	server->assign_armed = true;
+	server->assign_view = current_view(server);
+
+	if (server->assign_timer == NULL) {
+		struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
+		server->assign_timer = wl_event_loop_add_timer(loop, assign_timeout, server);
+	} else {
+		wl_event_source_timer_update(server->assign_timer, ASSIGN_TIMEOUT_MS);
+	}
+
+	ox_signal("assign");
+	ipc_broadcast(server);
+	wlr_log(WLR_INFO, "assign: armed — press a combo (Escape or the chord cancels)");
 }
+
+bool
+sitoa_assign_key(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
+{
+	if (!server->assign_armed) {
+		return false;
+	}
+
+	/* Modifier-only presses must neither cancel nor get assigned.  Caps
+	 * Lock switches the layout in this setup, so ignore it too. */
+	switch (keycode) {
+	case KEY_LEFTCTRL: case KEY_RIGHTCTRL:
+	case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT:
+	case KEY_LEFTALT: case KEY_RIGHTALT:
+	case KEY_LEFTMETA: case KEY_RIGHTMETA:
+	case KEY_CAPSLOCK:
+		return true;
+	}
+
+	uint32_t mods = modifiers & MOD_MASK;
+
+	if (keycode == KEY_ESC) {
+		sitoa_disarm_assignment(server, "assign-off");
+		return true;
+	}
+	if (keycode == KEY_Z && mods == (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT)) {
+		/* The arm chord toggles the mode off. */
+		sitoa_disarm_assignment(server, "assign-off");
+		return true;
+	}
+	if ((mods & WLR_MODIFIER_LOGO) == 0) {
+		/* Bare key press: leave the mode silently and forward the key. */
+		sitoa_disarm_assignment(server, "assign-off");
+		return false;
+	}
+
+	struct ox_view *view = server->assign_view;
+	if (view == NULL || !view_visible(view)) {
+		sitoa_disarm_assignment(server, "assign-off");
+		return true;
+	}
+
+	struct ox_view *owner = slot_owner(server, mods, keycode);
+	if (owner != NULL && owner != view) {
+		owner->slot = 0;
+		owner->slot_auto = false;
+	}
+	view->slot = (int) keycode;
+	view->slot_mods = mods;
+	view->slot_auto = false;
+
+	char label[64];
+	sitoa_slot_label(view, label, sizeof(label));
+	wlr_log(WLR_INFO, "assign: window %u bound to %s", view->id, label);
+
+	sitoa_disarm_assignment(server, "assigned");
+	return true;
+}
+
+bool
+sitoa_slot_press(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
+{
+	uint32_t mods = modifiers & MOD_MASK;
+	if (mods == 0) {
+		return false;
+	}
+	if (keycode == KEY_Z && mods == (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT)) {
+		return false; /* the arm chord always wins */
+	}
+
+	struct ox_view *owner = slot_owner(server, mods, keycode);
+	if (owner == NULL) {
+		return false;
+	}
+
+	if (owner == server->focused) {
+		/* The window's own combo unbinds it. */
+		owner->slot = 0;
+		owner->slot_auto = false;
+		wlr_log(WLR_INFO, "assign: cleared %s", key_name(keycode));
+		sitoa_arrange(server);
+		return true;
+	}
+
+	if (server->overview) {
+		server->overview = false;
+		server->overview_sel = NULL;
+	}
+	seat_set_focus(server->seat, owner);
+	sitoa_arrange(server);
+	return true;
+}
+
+/* ── Layout and focus ──────────────────────────────────────────────────── */
 
 void
 sitoa_arrange(struct ox_server *server)
@@ -342,51 +656,41 @@ sitoa_arrange(struct ox_server *server)
 		return;
 	}
 
-	int count = 0;
+	/* An armed window that is gone or no longer in focus cancels the
+	 * mode; nobody wants to assign a combo to a surprise target. */
+	if (server->assign_armed) {
+		struct ox_view *v = server->assign_view;
+		bool on_target = v != NULL && view_visible(v) &&
+			(server->overview ? v == server->overview_sel : v == server->focused);
+		if (!on_target) {
+			sitoa_disarm_assignment(server, "assign-off");
+		}
+	}
+
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (!view_visible(view)) {
 			continue;
 		}
-		count++;
-
-		struct wlr_box box = usable;
-		bool maximized = true;
-		if (view->fullscreen) {
-			box = full;
-			maximized = false;
-		} else if (view->floating) {
-			box = view->float_box;
-			maximized = false;
-		}
-		if (box.width <= 0 || box.height <= 0) {
-			continue;
-		}
-
-		view_set_core(view, box.x, box.y, box.width, box.height, maximized);
-
-		/* Only the focused fullscreen window is raised above panels.
-		 * An unfocused one stays in the normal tree, below the focused
-		 * window, so switching away reveals it instead of leaving the
-		 * fullscreen window on top of everything. */
-		struct wlr_scene_tree *parent =
-			(view->fullscreen && view == server->focused) ? server->fullscreen_tree : server->window_tree;
-		reparent(view, parent);
-		wlr_scene_node_set_enabled(&view->scene_tree->node, true);
-		wlr_scene_node_set_position(&view->scene_tree->node, box.x, box.y);
-		apply_node_scale(&view->scene_tree->node, 1.0, 1.0);
+		apply_view(server, view, true);
 	}
 
-	/* The focused window is at the head of the list: raising in reverse
-	 * order leaves it on top. */
-	wl_list_for_each_reverse (view, &server->views, link) {
-		if (view_visible(view)) {
+	/* In-strip frames never overlap; floating windows go above them. */
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (view_visible(view) && !view->floating && !view->fullscreen) {
+			wlr_scene_node_raise_to_top(&view->scene_tree->node);
+		}
+	}
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (view_visible(view) && view->floating) {
 			wlr_scene_node_raise_to_top(&view->scene_tree->node);
 		}
 	}
 
-	wlr_log(WLR_DEBUG, "sitoa: %d windows, usable %dx%d at %d,%d", count, usable.width, usable.height,
-		usable.x, usable.y);
+	strip_slide_start(server);
+
+	wlr_log(WLR_DEBUG, "sitoa: offset %.0f, usable %dx%d at %d,%d",
+		server->strip_offset, usable.width, usable.height, usable.x, usable.y);
 	ipc_broadcast(server);
 }
 
@@ -413,21 +717,20 @@ sitoa_cycle(struct ox_server *server, int dir)
 		return;
 	}
 
-	int count = count_views(server);
-	if (count == 0) {
+	if (count_views(server) == 0) {
 		return;
 	}
 
-	struct wl_list *cur = (server->focused != NULL) ? &server->focused->link : &server->views;
-	for (int guard = 0; guard < count + 1; guard++) {
+	struct wl_list *cur = (server->focused != NULL) ? &server->focused->strip_link : &server->strip;
+	for (int guard = 0; guard < count_views(server) + 1; guard++) {
 		struct wl_list *link = (dir >= 0) ? cur->next : cur->prev;
-		if (link == &server->views) {
-			link = (dir >= 0) ? server->views.next : server->views.prev;
+		if (link == &server->strip) {
+			link = (dir >= 0) ? server->strip.next : server->strip.prev;
 		}
-		if (link == &server->views) {
+		if (link == &server->strip) {
 			return;
 		}
-		struct ox_view *candidate = wl_container_of(link, candidate, link);
+		struct ox_view *candidate = wl_container_of(link, candidate, strip_link);
 		cur = link;
 		if (candidate == server->focused) {
 			continue;
@@ -438,6 +741,8 @@ sitoa_cycle(struct ox_server *server, int dir)
 		}
 	}
 }
+
+/* ── Window states ─────────────────────────────────────────────────────── */
 
 void
 sitoa_toggle_floating(struct ox_server *server)
@@ -485,7 +790,7 @@ sitoa_maximize(struct ox_server *server)
 	if (view->fullscreen) {
 		view_set_fullscreen(view, false);
 	}
-	view->floating = false;
+	view->floating = false; /* back into its strip frame */
 	sitoa_arrange(server);
 }
 
@@ -498,45 +803,7 @@ sitoa_close_current(struct ox_server *server)
 	}
 }
 
-bool
-sitoa_slot_key(struct ox_server *server, uint32_t keycode)
-{
-	int slot;
-	if (!slot_from_keycode(keycode, &slot)) {
-		return false;
-	}
-
-	struct ox_view *cur = current_view(server);
-	if (cur == NULL || !view_is_managed(cur)) {
-		return true;
-	}
-
-	struct ox_view *owner = NULL;
-	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
-		if (view_visible(view) && view->slot == slot) {
-			owner = view;
-			break;
-		}
-	}
-
-	if (owner == NULL) {
-		cur->slot = slot;
-		wlr_log(WLR_INFO, "sitoa: window %u bound to slot %c", cur->id, sitoa_slot_letter(slot));
-	} else if (owner == cur) {
-		cur->slot = -1;
-		wlr_log(WLR_INFO, "sitoa: slot %c cleared", sitoa_slot_letter(slot));
-	} else {
-		if (server->overview) {
-			server->overview = false;
-			server->overview_sel = NULL;
-		}
-		seat_set_focus(server->seat, owner);
-		sitoa_arrange(server);
-	}
-	ipc_broadcast(server);
-	return true;
-}
+/* ── Overview grid ─────────────────────────────────────────────────────── */
 
 bool
 sitoa_overview_active(struct ox_server *server)
@@ -608,7 +875,7 @@ sitoa_overview_move(struct ox_server *server, int dx, int dy)
 	int idx = 0;
 	bool found = false;
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (!view_visible(view)) {
 			continue;
 		}
@@ -646,7 +913,7 @@ sitoa_overview_move(struct ox_server *server, int dx, int dy)
 
 	struct ox_view *next = NULL;
 	int i = 0;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (!view_visible(view)) {
 			continue;
 		}
@@ -672,7 +939,7 @@ sitoa_overview_click(struct ox_server *server, double lx, double ly)
 
 	struct ox_view *hit = NULL;
 	struct ox_view *view;
-	wl_list_for_each (view, &server->views, link) {
+	wl_list_for_each (view, &server->strip, strip_link) {
 		if (!view_visible(view)) {
 			continue;
 		}
@@ -694,6 +961,115 @@ sitoa_overview_click(struct ox_server *server, double lx, double ly)
 	sitoa_overview_close(server, true);
 	return true;
 }
+
+/* Lay every window out as a live thumbnail in the overview grid. */
+static void
+overview_layout(struct ox_server *server)
+{
+	struct wlr_box usable, full;
+	sitoa_geometry(server, &usable, &full);
+
+	int n = count_views(server);
+	if (n == 0) {
+		server->overview = false;
+		server->overview_sel = NULL;
+		return;
+	}
+
+	struct ox_view *sel = server->overview_sel;
+	if (sel == NULL || !view_visible(sel)) {
+		sel = server->focused;
+	}
+	if (sel == NULL || !view_visible(sel)) {
+		sel = first_visible(server);
+	}
+	server->overview_sel = sel;
+
+	int cols = (int) ceil(sqrt((double) n));
+	if (cols < 1) {
+		cols = 1;
+	}
+	if (cols > n) {
+		cols = n;
+	}
+	int rows = (n + cols - 1) / cols;
+
+	int margin = OVERVIEW_MARGIN;
+	int gap = OVERVIEW_GAP;
+	int cell_w = (usable.width - 2 * margin - gap * (cols - 1)) / cols;
+	int cell_h = (usable.height - 2 * margin - gap * (rows - 1)) / rows;
+	if (cell_w < 32 || cell_h < 32) {
+		margin = 0;
+		gap = 0;
+		cell_w = usable.width / cols;
+		cell_h = usable.height / rows;
+	}
+	if (cell_w < 1) {
+		cell_w = 1;
+	}
+	if (cell_h < 1) {
+		cell_h = 1;
+	}
+
+	int grid_w = cols * cell_w + gap * (cols - 1);
+	int grid_h = rows * cell_h + gap * (rows - 1);
+	int grid_x = usable.x + (usable.width - grid_w) / 2;
+	int grid_y = usable.y + (usable.height - grid_h) / 2;
+
+	int i = 0;
+	struct ox_view *view;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (!view_visible(view)) {
+			continue;
+		}
+
+		int col = i % cols;
+		int row = i / cols;
+		int cell_x = grid_x + col * (cell_w + gap);
+		int cell_y = grid_y + row * (cell_h + gap);
+
+		int vw = view->conf_w > 0 ? view->conf_w : cell_w;
+		int vh = view->conf_h > 0 ? view->conf_h : cell_h;
+		double scale = fmin((double) cell_w / vw, (double) cell_h / vh);
+		if (scale > 1.0) {
+			scale = 1.0;
+		}
+		if (view != sel) {
+			scale *= OVERVIEW_OTHER_SCALE;
+		}
+		if (scale < 0.01) {
+			scale = 0.01;
+		}
+
+		int dw = (int) lround(vw * scale);
+		int dh = (int) lround(vh * scale);
+		int x = cell_x + (cell_w - dw) / 2;
+		int y = cell_y + (cell_h - dh) / 2;
+
+		reparent(view, server->window_tree);
+		wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+		wlr_scene_node_set_position(&view->scene_tree->node, x, y);
+		apply_node_scale(&view->scene_tree->node, scale, 1.0);
+
+		view->overview_box = (struct wlr_box){.x = x, .y = y, .width = dw, .height = dh};
+		view->overview_scale = scale;
+		i++;
+	}
+
+	/* Raise oldest first; the selected window ends up on top. */
+	wl_list_for_each_reverse (view, &server->strip, strip_link) {
+		if (view_visible(view)) {
+			wlr_scene_node_raise_to_top(&view->scene_tree->node);
+		}
+	}
+	if (sel != NULL && sel->scene_tree != NULL) {
+		wlr_scene_node_raise_to_top(&sel->scene_tree->node);
+	}
+
+	wlr_log(WLR_DEBUG, "overview: %d frames, %d cols, cell %dx%d", n, cols, cell_w, cell_h);
+}
+
+/* ── Interactive float and surface commits ─────────────────────────────── */
 
 void
 sitoa_float_begin(struct ox_view *view, struct wlr_box box)

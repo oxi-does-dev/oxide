@@ -32,14 +32,19 @@ struct ox_view {
 	int lx, ly;
 
 	/* Sitoa state (see sitoa.c). */
+	struct wl_list strip_link; // server::strip, creation order
 	bool on_stage;
 	bool fullscreen;
 	/* Freely placed by the user (mouse move/resize): the view keeps its
 	 * own box instead of filling the usable area. */
 	bool floating;
 	struct wlr_box float_box;
-	/* Super+Alt+<letter> slot: index into the letter table, -1 = unbound. */
+	/* Assigned combo: evdev keycode + modifiers, 0 = unbound. */
 	int slot;
+	uint32_t slot_mods;
+	/* The combo was auto-assigned (Super+1..9 frame numbering) and may
+	 * be renumbered when frames appear or disappear. */
+	bool slot_auto;
 	/* Drawn rectangle while the Super+W grid is open. */
 	struct wlr_box overview_box;
 	double overview_scale;

@@ -11,9 +11,12 @@ oxide - a Wayland kiosk compositor
 # DESCRIPTION
 
 Oxide is a Wayland compositor built on cage with the *Sitoa* window model
-("to bind" in Finnish): every window fills the usable area by default and
-switching windows raises the focused one, instead of rearranging a tiling
-grid. Windows can be bound to key slots that are assigned on the fly.
+("to bind" in Finnish): windows live on a horizontal strip, one frame per
+window, like frames on a cassette tape. A frame is the size of the usable
+area, so windows never overlap; switching focus slides the strip to the
+frame. A new window opens as its own new frame at the end of the strip and
+the strip slides to it. Windows can be bound to key combos that are assigned
+on the fly.
 
 Layer-shell panels are supported: background and bottom layers render below
 the windows, top and overlay above; exclusive zones shrink the usable area.
@@ -21,18 +24,25 @@ A focused fullscreen window is raised above the top layer.
 
 # WINDOW MODEL
 
-Every managed window fills the usable area; the focused window is on top.
-*Super+F* toggles true fullscreen (covering layer-shell panels), *Super+C*
-puts the window back into the usable area, and *Super+Alt+Space* toggles
-floating, where *Super+Left mouse button* drags the window and *Super+Right
-mouse button* resizes it from the nearest corner.
+Every managed window owns a frame the size of the usable area; frames follow
+each other horizontally and never overlap, and focus changes slide the strip
+to the focused frame. *Super+F* toggles true fullscreen (covering layer-shell
+panels), *Super+C* puts the window back into its frame, and
+*Super+Alt+Space* toggles floating, where *Super+Left mouse button* drags the
+window and *Super+Right mouse button* resizes it from the nearest corner;
+floating is the only state in which windows may overlap.
 
-*Super+Alt+<letter>* binds the focused window to that slot: on a free slot the
-window is bound, on a slot owned by another window Oxide switches to it, and
-on the focused window's own slot the binding is removed. *Super+W* opens the
-grid of all windows as live thumbnails: a click or *Enter* switches to the
-selected window, the arrow keys and *H/J/K/L* move the selection, *Escape*
-closes the grid, and *Super+Alt+<letter>* binds the selected window.
+Each window is automatically bound to *Super+1*..*Super+9* by its frame
+number; closing a frame renumbers the remaining automatic bindings, while
+bindings assigned by hand stay. *Super+Alt+Z* arms the assignment mode: the
+next combo with *Super* (for example *Super+3*) binds the focused window, and
+pressing that combo later slides to it. Pressing the focused window's own
+combo unbinds it; *Escape*, the arm chord again, a mouse click or a 2.5 s
+timeout cancels the mode. Assigned combos shadow the built-in bindings.
+
+*Super+W* opens the grid of all frames as live thumbnails: a click or *Enter*
+switches to the selected window, the arrow keys and *H/J/K/L* move the
+selection, *Escape* closes the grid.
 
 *Super+Tab*, *Super+J/K*, the arrow keys and *Alt+Tab* cycle the windows;
 scrolling with *Super* held does the same (in the grid it moves the
