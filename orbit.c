@@ -128,8 +128,10 @@ orbit_apply(struct ox_view *view)
 	}
 
 	struct ox_server *server = view->server;
-	int cw = server->core_box.width;
-	int ch = server->core_box.height;
+	/* Use the view's own configured box: ring satellites share the core
+	 * size, while a fullscreen view is configured to the full output. */
+	int cw = view->conf_w > 0 ? view->conf_w : server->core_box.width;
+	int ch = view->conf_h > 0 ? view->conf_h : server->core_box.height;
 	if (cw <= 0 || ch <= 0) {
 		return;
 	}
@@ -346,6 +348,8 @@ orbit_arrange(struct ox_server *server)
 	orbit_geometry(server, &g);
 	server->usable_box = g.usable;
 	server->core_box = g.core;
+	wlr_log(WLR_DEBUG, "arrange: usable %dx%d at %d,%d core %dx%d at %d,%d", g.usable.width,
+		g.usable.height, g.usable.x, g.usable.y, g.core.width, g.core.height, g.core.x, g.core.y);
 
 	int count = 0;
 	struct ox_view *view;
