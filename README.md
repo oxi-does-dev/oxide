@@ -75,6 +75,7 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+C` | maximize на рабочую область |
 | `Super+Alt+Space` | floating-режим окна |
 | `Super+W` | сетка всех окон |
+| `Super+Shift+W` | сменить обои (сохраняется в `~/.cache/roksi/wallpaper`) |
 | `Super+Alt+<буква>` | назначить/переключиться на слот окна |
 | `Super+Tab`, `Super+J` / `K`, стрелки | следующее / предыдущее окно |
 | `Alt+Tab` | то же |
@@ -108,6 +109,7 @@ oxide msg action overview on|off|toggle  # сетка всех окон
 oxide msg action fullscreen on|off|toggle
 oxide msg action maximize            # вернуть окно на рабочую область
 oxide msg action float-toggle        # отцепить/вернуть окно
+oxide msg action wallpaper           # сменить обои (сигнал шеллу)
 oxide msg action close-window
 oxide msg action quit
 ```

@@ -573,7 +573,12 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		}
 		return true;
 	case KEY_W:
-		sitoa_overview_toggle(server);
+		if (shift) {
+			/* Rotate the shell wallpaper. */
+			ox_signal("wallpaper");
+		} else {
+			sitoa_overview_toggle(server);
+		}
 		return true;
 	case KEY_D:
 		ox_signal("launcher");

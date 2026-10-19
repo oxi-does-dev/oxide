@@ -29,6 +29,7 @@
 #include "sitoa.h"
 #include "seat.h"
 #include "server.h"
+#include "util.h"
 #include "view.h"
 
 #define IPC_PATH_MAX 108
@@ -547,6 +548,10 @@ handle_command(struct ipc_client *client, char *line)
 			ok = true;
 		} else if (strcmp(action, "float-toggle") == 0) {
 			sitoa_toggle_floating(server);
+			ok = true;
+		} else if (strcmp(action, "wallpaper") == 0) {
+			/* The shell rotates ~/Pictures/wallpapers on this signal. */
+			ox_signal("wallpaper");
 			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);
