@@ -280,8 +280,19 @@ static struct wlr_keyboard *
 seat_primary_keyboard(struct ox_seat *seat)
 {
 	struct ox_keyboard_group *group;
+
+	/* Prefer a physical keyboard. Virtual keyboards (wtype, on-screen
+	 * keyboards) often install a single, unnamed layout; taking one of
+	 * those would mask the real us,ru layout in the shell. */
 	wl_list_for_each (group, &seat->keyboard_groups, link) {
-		return &group->wlr_group->keyboard;
+		if (!group->is_virtual && group->wlr_group->keyboard.keymap != NULL) {
+			return &group->wlr_group->keyboard;
+		}
+	}
+	wl_list_for_each (group, &seat->keyboard_groups, link) {
+		if (group->wlr_group->keyboard.keymap != NULL) {
+			return &group->wlr_group->keyboard;
+		}
 	}
 	return NULL;
 }
@@ -428,11 +439,27 @@ seat_switch_layout(struct ox_seat *seat, int direction)
 {
 	struct wlr_keyboard *first = NULL;
 	struct ox_keyboard_group *group;
+
+	/* Switch the physical keyboards; virtual ones usually have a single
+	 * layout and must not decide where the real keyboard goes. */
 	wl_list_for_each (group, &seat->keyboard_groups, link) {
+		if (group->is_virtual) {
+			continue;
+		}
 		struct wlr_keyboard *keyboard = &group->wlr_group->keyboard;
 		keyboard_switch_layout(keyboard, direction);
 		if (first == NULL) {
 			first = keyboard;
+		}
+	}
+
+	if (first == NULL) {
+		wl_list_for_each (group, &seat->keyboard_groups, link) {
+			struct wlr_keyboard *keyboard = &group->wlr_group->keyboard;
+			keyboard_switch_layout(keyboard, direction);
+			if (first == NULL) {
+				first = keyboard;
+			}
 		}
 	}
 
