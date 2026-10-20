@@ -53,11 +53,9 @@ struct ox_server {
 	struct wl_event_source *assign_timer;
 	bool overview;
 	struct ox_view *overview_sel;
-	/* Thumbnail under the cursor in the overview, and the wall-clock ms
-	 * of its first hover frame: activation needs a short dwell on the
-	 * same thumbnail, so twitching across gaps does not close the grid. */
+	/* Thumbnail selected in the overview: hover only picks, activation
+	 * happens on click (see process_cursor_motion). */
 	struct ox_view *overview_hover_target;
-	uint32_t overview_hover_since;
 	double axis_accum;
 	struct wlr_box usable_box;
 	/* Next id handed out to a cassette frame (see view::frame_id). */

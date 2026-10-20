@@ -1620,38 +1620,20 @@ static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
-	/* The grid does not forward pointer motion to the clients.  Hovering a
-	 * thumbnail enables activation (focus + leave the grid) — same as a
-	 * click — but only after the pointer DWELLS on that one thumbnail for
-	 * a short while: crossing gaps or swiping across the strip must not
-	 * slam the grid shut. */
-#define OVERVIEW_HOVER_MS 400
+	/* The grid does not forward pointer motion to the clients: the pointer
+	 * in the overview is a pick cursor — windows activate on click, not
+	 * on hover/hover-dwell, so simple cursor movement can never close the
+	 * grid. */
 	if (seat->server->overview) {
 		struct ox_server *server = seat->server;
 		wlr_seat_pointer_clear_focus(seat->seat);
 
-		if (time_msec != (uint32_t) -1 && !server->assign_armed) {
+		if (!server->assign_armed) {
 			double sx, sy;
 			struct wlr_surface *surface = NULL;
 			struct ox_view *hit = desktop_view_at(server, seat->cursor->x,
 							     seat->cursor->y, &surface, &sx, &sy);
-			if (hit != NULL && view_visible(hit)) {
-				if (hit != server->overview_hover_target) {
-					server->overview_hover_target = hit;
-					server->overview_hover_since = time_msec;
-				} else if (time_msec - server->overview_hover_since >= OVERVIEW_HOVER_MS &&
-					time_msec - server->overview_hover_since < 2000) {
-					/* 2000 ms cap: so a stale timestamp (after
-					 * suspend/VT switch) does not auto-fire. */
-					server->overview_sel = hit;
-					sitoa_overview_close(server, true);
-				}
-			} else {
-				/* On the background: forget the dwell, moving
-				 * back in starts a fresh one. */
-				server->overview_hover_target = NULL;
-				server->overview_hover_since = 0;
-			}
+			server->overview_sel = hit;
 		}
 
 		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
