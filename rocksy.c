@@ -75,8 +75,13 @@ shell_command(void)
 		snprintf(rocksy_path, sizeof rocksy_path, "%s/bin/rocksy", home);
 		if (access(rocksy_path, X_OK) == 0) {
 			/* `exec` replaces sh with the wrapper before it starts
-			 * quickshell, so the tracked pid stays the shell itself. */
-			snprintf(shell_cmd, sizeof shell_cmd, "exec %s", rocksy_path);
+			 * quickshell, so the tracked pid stays the shell itself.
+			 * The log is the same file `rocksy reload` writes: the
+			 * builtin's own attempts (and the wrapper's) all end up
+			 * visible post-mortem, instead of lost on tty1. */
+			snprintf(shell_cmd, sizeof shell_cmd,
+				 "exec %s >> \"$HOME/.cache/roksi/shell.log\" 2>&1",
+				 rocksy_path);
 			return shell_cmd;
 		}
 	}
