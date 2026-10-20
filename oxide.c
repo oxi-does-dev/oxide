@@ -444,6 +444,13 @@ main(int argc, char *argv[])
 
 	wlr_log_init(server.log_level, NULL);
 
+	/* IPC subscribers (the shell's state streams, status bars) vanish all
+	 * the time — on restart, on a crash, when a pipe closes. A broadcast
+	 * racing with such a disconnect must not take the whole compositor
+	 * down: ignore SIGPIPE so write() returns EPIPE and ipc_broadcast()
+	 * just drops that client. */
+	signal(SIGPIPE, SIG_IGN);
+
 	/* Wayland requires XDG_RUNTIME_DIR to be set. */
 	if (!getenv("XDG_RUNTIME_DIR")) {
 		wlr_log(WLR_ERROR, "XDG_RUNTIME_DIR is not set in the environment");
