@@ -554,9 +554,31 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			sitoa_arm_assignment(server);
 			return true;
 		}
+		/* Super+Alt+<combo> moves the focused window into the frame
+		 * of the window bound to Super+<combo>. */
+		if (sitoa_move_to_slot(server, keycode, modifiers)) {
+			return true;
+		}
 		if (keycode == KEY_SPACE) {
 			sitoa_toggle_floating(server);
 			return true;
+		}
+		/* Super+Alt+Left/Right moves the window into the neighbouring
+		 * frame (two windows share it, tiled); Super+Alt+Down pulls it
+		 * back out into a frame of its own. */
+		if (!shift && !ctrl) {
+			if (keycode == KEY_LEFT) {
+				sitoa_merge(server, -1);
+				return true;
+			}
+			if (keycode == KEY_RIGHT) {
+				sitoa_merge(server, 1);
+				return true;
+			}
+			if (keycode == KEY_DOWN) {
+				sitoa_unmerge(server);
+				return true;
+			}
 		}
 	}
 
@@ -1418,6 +1440,18 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 		if (!view) {
 			wlr_seat_pointer_clear_focus(wlr_seat);
 		} else {
+			/* Focus follows the pointer: touching a window focuses
+			 * it, no click needed.  Synthetic motions (time_msec
+			 * -1, e.g. from seat_set_focus) must not re-enter, and
+			 * while a combo is being assigned the target must not
+			 * change under the cursor. */
+			struct ox_server *server = seat->server;
+			if (time_msec != (uint32_t) -1 && !server->assign_armed &&
+			    view != server->focused &&
+			    (server->focused == NULL ||
+			     !view_is_transient_for(server->focused, view))) {
+				seat_set_focus(seat, view);
+			}
 			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
 		}

@@ -322,6 +322,7 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->impl = impl;
 	view->id = ++server->next_view_id;
 	wl_list_init(&view->strip_link);
+	view->frame_id = 0;
 	view->slot = 0;
 	view->slot_mods = 0;
 	view->slot_auto = false;

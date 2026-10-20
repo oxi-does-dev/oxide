@@ -323,6 +323,10 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		} else {
 			buf_puts(b, "null");
 		}
+		buf_puts(b, ",\"frame\":");
+		buf_printf(b, "%d", sitoa_frame_number(view) + 1);
+		buf_puts(b, ",\"frame_size\":");
+		buf_printf(b, "%d", sitoa_frame_size(view));
 		buf_putc(b, '}');
 
 		free(title);
@@ -549,6 +553,12 @@ handle_command(struct ipc_client *client, char *line)
 		} else if (strcmp(action, "maximize") == 0) {
 			sitoa_maximize(server);
 			ok = true;
+		} else if (strcmp(action, "merge-left") == 0) {
+			ok = sitoa_merge(server, -1);
+		} else if (strcmp(action, "merge-right") == 0) {
+			ok = sitoa_merge(server, 1);
+		} else if (strcmp(action, "unmerge") == 0) {
+			ok = sitoa_unmerge(server);
 		} else if (strcmp(action, "float-toggle") == 0) {
 			sitoa_toggle_floating(server);
 			ok = true;

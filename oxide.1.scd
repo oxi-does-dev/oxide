@@ -15,8 +15,11 @@ Oxide is a Wayland compositor built on cage with the *Sitoa* window model
 window, like frames on a cassette tape. A frame is the size of the usable
 area, so windows never overlap; switching focus slides the strip to the
 frame. A new window opens as its own new frame at the end of the strip and
-the strip slides to it. Windows can be bound to key combos that are assigned
-on the fly.
+the strip slides to it. Frames can be combined on demand: *Super+Alt+2*
+moves the focused window into the frame bound to *Super+2*, and the windows
+then share that frame in equal columns. Windows can be bound to key combos
+that are assigned on the fly. Focus follows the pointer: hovering a window
+focuses it, no click needed.
 
 Layer-shell panels are supported: background and bottom layers render below
 the windows, top and overlay above; exclusive zones shrink the usable area.
@@ -32,6 +35,18 @@ panels), *Super+C* puts the window back into its frame, and
 window and *Super+Right mouse button* resizes it from the nearest corner;
 floating is the only state in which windows may overlap. A window in its
 frame cannot be moved or resized — it stays pinned to the frame.
+
+Frames can be combined, but only on purpose: *Super+Alt+<combo>* (for
+example *Super+Alt+2*) moves the focused window into the frame of the window
+bound to *Super+<combo>*; *Super+Alt+Left/Right* targets the neighbouring
+frame instead, and *Super+Alt+Down* pulls the focused window back out into a
+frame of its own. Windows sharing a frame are tiled side by side in equal
+columns. Floating and fullscreen windows are docked back into the target
+frame by the move.
+
+Focus follows the pointer: moving the cursor onto a window focuses it, so a
+click is only needed to interact with the client. While a combo is being
+assigned the pointer does not change the target window.
 
 Each window is automatically bound to *Super+1*..*Super+9* by its frame
 number; closing a frame renumbers the remaining automatic bindings, while
@@ -64,6 +79,7 @@ oxide msg focus --json | --id N
 oxide msg layout
 oxide msg action switch-layout next|prev
 oxide msg action cycle|overview|fullscreen|maximize|float-toggle|close-window|quit
+oxide msg action merge-left|merge-right|unmerge
 ```
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with

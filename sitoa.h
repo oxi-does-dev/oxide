@@ -16,6 +16,11 @@
  * the next frame is in view.  A new window opens as its own new frame
  * ("its own workspace") and the strip slides to it.
  *
+ * Frames can be combined on purpose: Super+Alt+2 moves the focused window
+ * into the frame bound to Super+2 (or Super+Alt+Left/Right for the
+ * neighbouring frame).  Windows sharing a frame are tiled side by side;
+ * Super+Alt+Down splits one back out into a fresh frame.
+ *
  * Key assignments: Super+Alt+Z arms "assign" mode; the next modified key
  * combo (say Super+3) binds the focused window, and later pressing Super+3
  * slides to that window.  By default every window gets the first free
@@ -62,6 +67,26 @@ void sitoa_toggle_fullscreen(struct ox_server *server);
 
 /* Put the focused window back into its strip frame. */
 void sitoa_maximize(struct ox_server *server);
+
+/* Merge: move the focused window into the neighbouring frame (dir < 0 to
+ * the left, dir > 0 to the right).  Both windows then share that frame,
+ * tiled side by side.  Returns true if a neighbouring frame existed. */
+bool sitoa_merge(struct ox_server *server, int dir);
+
+/* Move the focused window into the frame of the window bound to
+ * Super+<combo>, e.g. Super+Alt+2 moves it into the frame on Super+2.
+ * Returns true if such a window exists. */
+bool sitoa_move_to_slot(struct ox_server *server, uint32_t keycode, uint32_t modifiers);
+
+/* Split the focused window out of its frame into a new frame right after
+ * it.  Returns true if the frame had other windows. */
+bool sitoa_unmerge(struct ox_server *server);
+
+/* 0-based frame number of the view, -1 if it is not on the strip. */
+int sitoa_frame_number(struct ox_view *view);
+
+/* How many windows share the view's frame (0 if not on the strip). */
+int sitoa_frame_size(struct ox_view *view);
 
 /* Close the focused window (or the selected one in the grid). */
 void sitoa_close_current(struct ox_server *server);

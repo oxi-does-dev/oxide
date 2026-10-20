@@ -4,7 +4,9 @@
  * Windows are frames on a horizontal strip, each one the size of the
  * usable area, so neighbours never overlap.  Switching focus slides the
  * strip sideways; a new window opens as its own new frame and the strip
- * slides to it, like advancing a film.
+ * slides to it, like advancing a film.  Frames can be combined explicitly
+ * (Super+Alt+Left/Right): windows sharing a frame are tiled side by side
+ * inside it, and Super+Alt+Down splits one back out.
  *
  * Copyright (C) 2026
  *
@@ -203,18 +205,153 @@ current_view(struct ox_server *server)
 	return server->focused;
 }
 
+/* ── Frames: windows sharing one frame are tiled inside it ─────────────── */
+
+/* Views with the same frame_id form one frame.  Members are kept
+ * contiguous on the strip, so frames can be walked by frame_id changes. */
+
 static int
-strip_index(struct ox_server *server, struct ox_view *view)
+frame_index(struct ox_server *server, struct ox_view *view)
 {
-	int i = 0;
+	int idx = -1;
+	uint32_t prev = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id != prev) {
+			idx++;
+			prev = v->frame_id;
+		}
+		if (v == view) {
+			return idx;
+		}
+	}
+	return -1;
+}
+
+static int
+frame_total(struct ox_server *server)
+{
+	int n = 0;
+	uint32_t prev = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id != prev) {
+			n++;
+			prev = v->frame_id;
+		}
+	}
+	return n;
+}
+
+/* First member of the frame with index |target| in strip order. */
+static struct ox_view *
+frame_at(struct ox_server *server, int target)
+{
+	int idx = -1;
+	uint32_t prev = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id != prev) {
+			idx++;
+			prev = v->frame_id;
+			if (idx == target) {
+				return v;
+			}
+		}
+	}
+	return NULL;
+}
+
+static struct ox_view *
+frame_last(struct ox_server *server, uint32_t id, struct ox_view *skip)
+{
+	struct ox_view *v, *last = NULL;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v != skip && v->frame_id == id) {
+			last = v;
+		}
+	}
+	return last;
+}
+
+static bool
+view_tiled(struct ox_view *view)
+{
+	return view_visible(view) && !view->floating && !view->fullscreen;
+}
+
+static int
+frame_tiled_count(struct ox_server *server, uint32_t id)
+{
+	int n = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id == id && view_tiled(v)) {
+			n++;
+		}
+	}
+	return n;
+}
+
+static int
+frame_tiled_pos(struct ox_server *server, struct ox_view *view)
+{
+	int pos = 0;
 	struct ox_view *v;
 	wl_list_for_each (v, &server->strip, strip_link) {
 		if (v == view) {
-			return i;
+			return pos;
 		}
-		i++;
+		if (v->frame_id == view->frame_id && view_tiled(v)) {
+			pos++;
+		}
 	}
-	return -1;
+	return 0;
+}
+
+static int
+frame_visible_count(struct ox_server *server, uint32_t id)
+{
+	int n = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id == id && view_visible(v)) {
+			n++;
+		}
+	}
+	return n;
+}
+
+static int
+frame_visible_pos(struct ox_server *server, struct ox_view *view)
+{
+	int pos = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v == view) {
+			return pos;
+		}
+		if (v->frame_id == view->frame_id && view_visible(v)) {
+			pos++;
+		}
+	}
+	return 0;
+}
+
+/* Cell of a tiled window inside its frame: members split the usable area
+ * into equal columns.  A window alone in its frame gets the whole area. */
+static struct wlr_box
+frame_cell(struct ox_server *server, struct ox_view *view, const struct wlr_box *usable)
+{
+	struct wlr_box cell = *usable;
+	int n = frame_tiled_count(server, view->frame_id);
+	if (n <= 1) {
+		return cell;
+	}
+	int pos = frame_tiled_pos(server, view);
+	cell.x = usable->x + usable->width * pos / n;
+	cell.width = usable->x + usable->width * (pos + 1) / n - cell.x;
+	return cell;
 }
 
 /* Scene position of frame |i| taking the strip scroll offset into account. */
@@ -250,6 +387,8 @@ apply_view(struct ox_server *server, struct ox_view *view, bool configure)
 	} else if (view->floating) {
 		box = view->float_box;
 		maximized = false;
+	} else {
+		box = frame_cell(server, view, &usable);
 	}
 
 	if (configure && box.width > 0 && box.height > 0) {
@@ -266,8 +405,9 @@ apply_view(struct ox_server *server, struct ox_view *view, bool configure)
 	} else if (view->floating) {
 		wlr_scene_node_set_position(&view->scene_tree->node, view->float_box.x, view->float_box.y);
 	} else {
-		int i = strip_index(server, view);
+		int i = frame_index(server, view);
 		int x = (i >= 0) ? frame_scene_x(server, i, &usable) : usable.x;
+		x += box.x - usable.x;
 		wlr_scene_node_set_position(&view->scene_tree->node, x, usable.y);
 	}
 	apply_node_scale(&view->scene_tree->node, 1.0, 1.0);
@@ -325,12 +465,13 @@ sitoa_view_mapped(struct ox_view *view)
 	}
 
 	/* The new window opens as its own new frame at the end of the strip. */
+	view->frame_id = ++server->next_frame_id;
 	wl_list_init(&view->strip_link);
 	wl_list_insert(server->strip.prev, &view->strip_link);
 
 	/* Auto-assign a Super+<digit> combo: the frame number if it is
 	 * still free, otherwise the first free digit. */
-	int idx = strip_index(server, view);
+	int idx = frame_index(server, view);
 	uint32_t chosen = 0;
 	uint32_t preferred = (idx >= 0 && idx < 9) ? KEY_1 + (uint32_t) idx : 0;
 	if (preferred != 0 && slot_owner(server, WLR_MODIFIER_LOGO, preferred) == NULL) {
@@ -368,6 +509,8 @@ sitoa_place_view(struct ox_view *view)
 	} else if (view->floating) {
 		box = view->float_box;
 		maximized = false;
+	} else {
+		box = frame_cell(server, view, &usable);
 	}
 	if (box.width <= 0 || box.height <= 0) {
 		return;
@@ -380,12 +523,13 @@ sitoa_place_view(struct ox_view *view)
 		} else {
 			/* On the initial commit the view is not on the strip
 			 * yet; it will become the last frame. */
-			int i = strip_index(server, view);
+			int i = frame_index(server, view);
 			if (i < 0) {
-				i = wl_list_length(&server->strip);
+				i = frame_total(server);
 			}
 			wlr_scene_node_set_position(&view->scene_tree->node,
-						    frame_scene_x(server, i, &usable), usable.y);
+						    frame_scene_x(server, i, &usable) + box.x - usable.x,
+						    usable.y);
 		}
 		apply_node_scale(&view->scene_tree->node, 1.0, 1.0);
 	}
@@ -400,7 +544,7 @@ strip_tick(void *data)
 	struct wlr_box usable, full;
 	sitoa_geometry(server, &usable, &full);
 
-	int idx = strip_index(server, server->focused);
+	int idx = frame_index(server, server->focused);
 	double target = (idx > 0) ? (double) idx * usable.width : 0.0;
 
 	if (fabs(target - server->strip_offset) < 1.0) {
@@ -414,9 +558,11 @@ strip_tick(void *data)
 		if (!view_visible(view) || view->floating || view->fullscreen) {
 			continue;
 		}
-		int i = strip_index(server, view);
+		int i = frame_index(server, view);
+		struct wlr_box cell = frame_cell(server, view, &usable);
 		wlr_scene_node_set_position(&view->scene_tree->node,
-					    frame_scene_x(server, i, &usable), usable.y);
+					    frame_scene_x(server, i, &usable) + cell.x - usable.x,
+					    usable.y);
 	}
 
 	if (idx >= 0 && fabs(target - server->strip_offset) < 1.0) {
@@ -433,7 +579,7 @@ strip_slide_start(struct ox_server *server)
 {
 	struct wlr_box usable, full;
 	sitoa_geometry(server, &usable, &full);
-	int idx = strip_index(server, server->focused);
+	int idx = frame_index(server, server->focused);
 	double target = (idx > 0) ? (double) idx * usable.width : 0.0;
 
 	if (idx < 0 || fabs(target - server->strip_offset) < 0.5) {
@@ -471,20 +617,61 @@ slot_owner(struct ox_server *server, uint32_t mods, uint32_t keycode)
 	return NULL;
 }
 
+/* The window that represents a frame in the auto Super+1..9 numbering:
+ * the first member that does not keep a manually assigned combo. */
+static struct ox_view *
+frame_rep(struct ox_server *server, uint32_t id)
+{
+	struct ox_view *view;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (view->frame_id != id) {
+			continue;
+		}
+		if (view->slot != 0 && !view->slot_auto) {
+			continue;
+		}
+		return view;
+	}
+	return NULL;
+}
+
 void
 sitoa_strip_renumber(struct ox_server *server)
 {
-	int i = 0;
+	/* Auto combos are always derived from the current frame order: drop
+	 * them all, then give each frame the digit of its position.  Windows
+	 * with manual combos keep those, and frames whose members all have
+	 * manual combos simply get no auto digit. */
 	struct ox_view *view;
 	wl_list_for_each (view, &server->strip, strip_link) {
-		int want = i + 1;
-		uint32_t key = (want >= 1 && want <= 9) ? KEY_1 + want - 1 : 0;
-		if (view->slot_auto && key != 0 && view->slot != (int) key &&
-		    slot_owner(server, WLR_MODIFIER_LOGO, key) == NULL) {
-			view->slot = (int) key;
-			view->slot_mods = WLR_MODIFIER_LOGO;
+		if (view->slot_auto) {
+			view->slot = 0;
+			view->slot_mods = 0;
+			view->slot_auto = false;
 		}
-		i++;
+	}
+
+	int idx = -1;
+	uint32_t prev = 0;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (view->frame_id == prev) {
+			continue;
+		}
+		prev = view->frame_id;
+		idx++;
+		if (idx >= 9) {
+			continue;
+		}
+		uint32_t key = KEY_1 + (uint32_t) idx;
+		if (slot_owner(server, WLR_MODIFIER_LOGO, key) != NULL) {
+			continue;
+		}
+		struct ox_view *rep = frame_rep(server, view->frame_id);
+		if (rep != NULL) {
+			rep->slot = (int) key;
+			rep->slot_mods = WLR_MODIFIER_LOGO;
+			rep->slot_auto = true;
+		}
 	}
 }
 
@@ -794,6 +981,162 @@ sitoa_maximize(struct ox_server *server)
 	sitoa_arrange(server);
 }
 
+/* ── Combining frames ──────────────────────────────────────────────────── */
+
+/* Dock |view| into the frame |frame_id|: its windows end up tiled next to
+ * the view.  Floating/fullscreen views are dropped back to tiled first. */
+static bool
+merge_into_frame(struct ox_server *server, struct ox_view *view, uint32_t frame_id)
+{
+	if (view == NULL || !view_visible(view) || frame_id == 0) {
+		return false;
+	}
+	if (view->frame_id == frame_id) {
+		return false; /* already in that frame */
+	}
+
+	if (view->fullscreen) {
+		view_set_fullscreen(view, false);
+	}
+	view->floating = false;
+	view->frame_id = frame_id;
+
+	/* Keep the members of a frame contiguous on the strip: park the
+	 * moved view after the last window of its new frame. */
+	struct ox_view *last = frame_last(server, frame_id, view);
+	if (last != NULL) {
+		wl_list_remove(&view->strip_link);
+		wl_list_insert(&last->strip_link, &view->strip_link);
+	}
+
+	sitoa_strip_renumber(server);
+	seat_set_focus(server->seat, view);
+	sitoa_arrange(server);
+	return true;
+}
+
+bool
+sitoa_merge(struct ox_server *server, int dir)
+{
+	struct ox_view *view = current_view(server);
+	if (view == NULL || !view_visible(view)) {
+		return false;
+	}
+
+	int idx = frame_index(server, view);
+	if (idx < 0) {
+		return false;
+	}
+	struct ox_view *neighbour = frame_at(server, idx + dir);
+	if (neighbour == NULL || neighbour->frame_id == view->frame_id) {
+		return false; /* no frame in that direction */
+	}
+
+	if (!merge_into_frame(server, view, neighbour->frame_id)) {
+		return false;
+	}
+	wlr_log(WLR_INFO, "sitoa: window %u merged into the frame on the %s",
+		view->id, dir < 0 ? "left" : "right");
+	return true;
+}
+
+bool
+sitoa_move_to_slot(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
+{
+	struct ox_view *view = current_view(server);
+	if (view == NULL || !view_visible(view)) {
+		return false;
+	}
+
+	/* Super+Alt+<combo> targets the window bound to Super+<combo>. */
+	uint32_t mods = (modifiers & MOD_MASK) & ~(uint32_t) WLR_MODIFIER_ALT;
+	if ((mods & WLR_MODIFIER_LOGO) == 0) {
+		return false;
+	}
+
+	struct ox_view *target = slot_owner(server, mods, keycode);
+	if (target == NULL) {
+		return false;
+	}
+	if (target == view || target->floating || target->fullscreen) {
+		return true; /* nothing sensible to merge into */
+	}
+	if (target->frame_id == view->frame_id) {
+		return true; /* already sharing that frame */
+	}
+	if (!merge_into_frame(server, view, target->frame_id)) {
+		return true;
+	}
+
+	char label[64];
+	sitoa_slot_label(target, label, sizeof(label));
+	wlr_log(WLR_INFO, "sitoa: window %u moved into the %s frame", view->id, label);
+	return true;
+}
+
+bool
+sitoa_unmerge(struct ox_server *server)
+{
+	struct ox_view *view = current_view(server);
+	if (view == NULL || !view_visible(view) || view->floating || view->fullscreen) {
+		return false;
+	}
+
+	uint32_t old_id = view->frame_id;
+	int members = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id == old_id) {
+			members++;
+		}
+	}
+	if (members <= 1) {
+		return false; /* already alone in its frame */
+	}
+
+	view->frame_id = ++server->next_frame_id;
+
+	/* The new frame takes the place right after the old one. */
+	struct ox_view *last = frame_last(server, old_id, view);
+	wl_list_remove(&view->strip_link);
+	if (last != NULL) {
+		wl_list_insert(&last->strip_link, &view->strip_link);
+	} else {
+		wl_list_insert(server->strip.prev, &view->strip_link);
+	}
+
+	sitoa_strip_renumber(server);
+	seat_set_focus(server->seat, view);
+	sitoa_arrange(server);
+	wlr_log(WLR_INFO, "sitoa: window %u split out of its frame", view->id);
+	return true;
+}
+
+int
+sitoa_frame_number(struct ox_view *view)
+{
+	if (view == NULL || view->server == NULL) {
+		return -1;
+	}
+	return frame_index(view->server, view);
+}
+
+int
+sitoa_frame_size(struct ox_view *view)
+{
+	if (view == NULL || view->server == NULL) {
+		return 0;
+	}
+	int n = 0;
+	struct ox_view *v;
+	wl_list_for_each (v, &view->server->strip, strip_link) {
+		if (v->frame_id == view->frame_id) {
+			n++;
+		}
+	}
+	return n;
+}
+
 void
 sitoa_close_current(struct ox_server *server)
 {
@@ -860,7 +1203,7 @@ sitoa_overview_move(struct ox_server *server, int dx, int dy)
 		return;
 	}
 
-	int n = count_views(server);
+	int n = frame_total(server);
 	if (n == 0) {
 		return;
 	}
@@ -872,22 +1215,9 @@ sitoa_overview_move(struct ox_server *server, int dx, int dy)
 		cols = n;
 	}
 
-	int idx = 0;
-	bool found = false;
-	struct ox_view *view;
-	wl_list_for_each (view, &server->strip, strip_link) {
-		if (!view_visible(view)) {
-			continue;
-		}
-		if (view == server->overview_sel) {
-			found = true;
-			break;
-		}
-		idx++;
-	}
-
+	int idx = frame_index(server, server->overview_sel);
 	int target = 0;
-	if (found) {
+	if (idx >= 0) {
 		int col = idx % cols;
 		int row = idx / cols;
 		int ncol = col + dx;
@@ -911,20 +1241,12 @@ sitoa_overview_move(struct ox_server *server, int dx, int dy)
 		}
 	}
 
-	struct ox_view *next = NULL;
-	int i = 0;
-	wl_list_for_each (view, &server->strip, strip_link) {
-		if (!view_visible(view)) {
-			continue;
-		}
-		if (i == target) {
-			next = view;
-			break;
-		}
-		i++;
+	if (target == idx) {
+		return;
 	}
 
-	if (next != NULL && next != server->overview_sel) {
+	struct ox_view *next = frame_at(server, target);
+	if (next != NULL) {
 		server->overview_sel = next;
 		sitoa_arrange(server);
 	}
@@ -969,7 +1291,7 @@ overview_layout(struct ox_server *server)
 	struct wlr_box usable, full;
 	sitoa_geometry(server, &usable, &full);
 
-	int n = count_views(server);
+	int n = frame_total(server);
 	if (n == 0) {
 		server->overview = false;
 		server->overview_sel = NULL;
@@ -1016,21 +1338,34 @@ overview_layout(struct ox_server *server)
 	int grid_x = usable.x + (usable.width - grid_w) / 2;
 	int grid_y = usable.y + (usable.height - grid_h) / 2;
 
-	int i = 0;
 	struct ox_view *view;
 	wl_list_for_each (view, &server->strip, strip_link) {
 		if (!view_visible(view)) {
 			continue;
 		}
 
-		int col = i % cols;
-		int row = i / cols;
+		int fi = frame_index(server, view);
+		if (fi < 0) {
+			continue;
+		}
+		int col = fi % cols;
+		int row = fi / cols;
 		int cell_x = grid_x + col * (cell_w + gap);
 		int cell_y = grid_y + row * (cell_h + gap);
 
-		int vw = view->conf_w > 0 ? view->conf_w : cell_w;
+		/* Windows sharing a frame share its thumbnail cell, split into
+		 * equal columns like on the strip itself. */
+		int members = frame_visible_count(server, view->frame_id);
+		int member = frame_visible_pos(server, view);
+		if (members < 1) {
+			members = 1;
+		}
+		int sub_x = cell_x + cell_w * member / members;
+		int sub_w = cell_x + cell_w * (member + 1) / members - sub_x;
+
+		int vw = view->conf_w > 0 ? view->conf_w : sub_w;
 		int vh = view->conf_h > 0 ? view->conf_h : cell_h;
-		double scale = fmin((double) cell_w / vw, (double) cell_h / vh);
+		double scale = fmin((double) sub_w / vw, (double) cell_h / vh);
 		if (scale > 1.0) {
 			scale = 1.0;
 		}
@@ -1043,7 +1378,7 @@ overview_layout(struct ox_server *server)
 
 		int dw = (int) lround(vw * scale);
 		int dh = (int) lround(vh * scale);
-		int x = cell_x + (cell_w - dw) / 2;
+		int x = sub_x + (sub_w - dw) / 2;
 		int y = cell_y + (cell_h - dh) / 2;
 
 		reparent(view, server->window_tree);
@@ -1053,7 +1388,6 @@ overview_layout(struct ox_server *server)
 
 		view->overview_box = (struct wlr_box){.x = x, .y = y, .width = dw, .height = dh};
 		view->overview_scale = scale;
-		i++;
 	}
 
 	/* Raise oldest first; the selected window ends up on top. */

@@ -20,6 +20,12 @@ Oxide — Wayland-композитор на базе [Cage](https://github.com/c
   вернуть fullscreen/floating-окно в его кадр;
 - `Super+Alt+Space` — floating: единственный режим, где окна могут
   перекрываться; двигать (`Super+ЛКМ`) и масштабировать (`Super+ПКМ`).
+- кадры можно **совмещать**: `Super+Alt+<комбо>` переносит текущее окно в
+  кадр, привязанный к этому комбо (`Super+Alt+2` → кадр на `Super+2`), и
+  окна делят кадр на равные колонки; `Super+Alt+Left/Right` — в соседний
+  кадр, `Super+Alt+Down` — обратно в отдельный;
+- фокус следует за указателем: достаточно навести курсор на окно, клик не
+  нужен.
 
 Панели и прочие клиенты `wlr-layer-shell` поддерживаются: `background` и
 `bottom` рисуются под окнами, `top` и `overlay` — над; exclusive-зоны
@@ -82,6 +88,9 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+W` | сетка всех окон |
 | `Super+Shift+W` | сменить обои (сохраняется в `~/.cache/roksi/wallpaper`) |
 | `Super+Alt+Z`, затем комбо | привязать окно к комбо (`Super+Alt+Z` → `Super+3`) |
+| `Super+Alt+<комбо>` | перенести окно в кадр этого комбо (`Super+Alt+2`) |
+| `Super+Alt+Left/Right` | перенести окно в кадр слева/справа |
+| `Super+Alt+Down` | вынести окно из общего кадра в собственный |
 | `Super+1`..`Super+9` | перейти к кадру (авто-номера окна) |
 | `Super+Tab`, `Super+J` / `K`, стрелки | следующее / предыдущее окно |
 | `Alt+Tab` | то же |
@@ -90,8 +99,9 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+Shift+G` / `Ctrl+G` | очистить / сменить цвет рисования |
 | медиа-клавиши | громкость, mute |
 
-Клик по окну фокусирует его и передаётся приложению; в сетке клик по
-миниатюре переключает на это окно. Колесо мыши с зажатым `Super`
+Наведение курсора фокусирует окно (клик для этого не нужен), клик
+фокусирует и передаётся приложению; в сетке клик по миниатюре переключает
+на это окно. Колесо мыши с зажатым `Super`
 переключает кадры, в сетке — двигает выбор. `Super+ЛКМ` двигает и
 `Super+ПКМ` масштабирует только **floating**-окно; окно в кадре
 неподвижно (сначала `Super+Alt+Space`, потом тащить). `Caps` переключает
@@ -119,6 +129,8 @@ oxide msg action overview on|off|toggle  # сетка всех окон
 oxide msg action fullscreen on|off|toggle
 oxide msg action maximize            # вернуть окно в его кадр
 oxide msg action float-toggle        # отцепить/вернуть окно
+oxide msg action merge-left|merge-right  # перенести окно в соседний кадр
+oxide msg action unmerge             # вынести окно из общего кадра
 oxide msg action wallpaper           # сменить обои (сигнал шеллу)
 oxide msg action close-window
 oxide msg action quit
@@ -130,7 +142,8 @@ oxide msg action quit
 `roksi/shell.qml` уже используют `wm-msg`.
 
 В `state` у окон есть `id`, `app_id`, `title`, `is_focused`, `floating`,
-`fullscreen` и `slot` (`"Super+3"` или `null`); `mode` — `sitoa`,
+`fullscreen`, `slot` (`"Super+3"` или `null`), `frame` (номер кадра с 1) и
+`frame_size` (сколько окон в кадре); `mode` — `sitoa`,
 `overview` — `true`/`false`, `assigning` — ждёт ли композитор комбо для
 назначения; `layout_short` — строго `us`/`ru` для отображения в панели.
 

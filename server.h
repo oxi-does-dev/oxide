@@ -54,6 +54,8 @@ struct ox_server {
 	struct ox_view *overview_sel;
 	double axis_accum;
 	struct wlr_box usable_box;
+	/* Next id handed out to a cassette frame (see view::frame_id). */
+	uint32_t next_frame_id;
 
 	/* IPC: `oxide msg` (see ipc.c). */
 	struct wl_event_source *ipc_source;

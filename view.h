@@ -33,6 +33,9 @@ struct ox_view {
 
 	/* Sitoa state (see sitoa.c). */
 	struct wl_list strip_link; // server::strip, creation order
+	/* Windows sharing a frame id are tiled inside one cassette frame;
+	 * every new window starts in a frame of its own. */
+	uint32_t frame_id;
 	bool on_stage;
 	bool fullscreen;
 	/* Freely placed by the user (mouse move/resize): the view keeps its
