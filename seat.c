@@ -639,7 +639,8 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			ox_spawn_home(".local/bin/driftshell-shot", NULL);
 			return true;
 		}
-		return false;
+		ox_signal("dash");
+		return true;
 	case KEY_R:
 		if (shift) {
 			ox_spawn_home(".local/bin/driftshell-record", NULL);

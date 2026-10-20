@@ -81,6 +81,7 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+T` / `Super+Shift+T` | kitty / alacritty |
 | `Super+Q` / `Super+Shift+Q` | закрыть окно / выйти из oxide |
 | `Super+D` | лаунчер Rocksy |
+| `Super+S` | дашборд Rocksy (часы, железо, таймер, кадры) |
 | `Super+V` / `Super+A` | буфер обмена / AI-панель |
 | `Super+F` | fullscreen (поверх панели), повторно — обратно |
 | `Super+C` | вернуть окно в его кадр (из floating/fullscreen) |
