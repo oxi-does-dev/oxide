@@ -120,4 +120,5 @@ void sitoa_float_end(struct ox_view *view);
 /* Re-apply the current transform after a surface commit. */
 void sitoa_view_commit(struct ox_view *view);
 
+bool view_visible(struct ox_view *view);
 #endif

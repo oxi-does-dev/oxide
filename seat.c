@@ -1412,10 +1412,37 @@ static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
-	/* The grid does not forward pointer motion to the clients. */
+	/* The grid does not forward pointer motion to the clients.  Hovering a
+	 * thumbnail activates it (focus + leave the grid) — same as a click,
+	 * so the mouse alone is enough to switch windows.  We only fire after
+	 * the pointer has left the thumbnail it was on when the grid opened,
+	 * otherwise the grid would close the instant it appears. */
 	if (seat->server->overview) {
+		struct ox_server *server = seat->server;
 		wlr_seat_pointer_clear_focus(seat->seat);
-		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
+
+		if (time_msec != (uint32_t) -1 && !server->assign_armed) {
+			double sx, sy;
+			struct wlr_surface *surface = NULL;
+			struct ox_view *hit = desktop_view_at(server, seat->cursor->x,
+							     seat->cursor->y, &surface, &sx, &sy);
+			if (hit != NULL && view_visible(hit)) {
+				if (!server->overview_hover_armed) {
+					server->overview_hover_origin = hit;
+					server->overview_hover_armed = true;
+				} else if (hit != server->overview_hover_origin) {
+					server->overview_sel = hit;
+					sitoa_overview_close(server, true);
+				}
+			} else {
+				if (!server->overview_hover_armed) {
+					server->overview_hover_origin = NULL;
+					server->overview_hover_armed = true;
+				}
+			}
+		}
+
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 		return;
 	}
 

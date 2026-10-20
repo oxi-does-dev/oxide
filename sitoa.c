@@ -165,7 +165,7 @@ apply_node_scale(struct wlr_scene_node *node, double scale, double opacity)
 	}
 }
 
-static bool
+bool
 view_visible(struct ox_view *view)
 {
 	return view->on_stage && view->scene_tree != NULL && view_is_managed(view);
@@ -425,6 +425,9 @@ sitoa_init(struct ox_server *server)
 	server->focused = NULL;
 	server->overview = false;
 	server->overview_sel = NULL;
+	server->overview_hover_origin = NULL;
+	server->overview_hover_armed = false;
+	server->overview_hover_armed = false;
 	server->axis_accum = 0.0;
 
 	/* Layer-shell trees in stacking order around the strip tree. */
@@ -822,6 +825,8 @@ sitoa_slot_press(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
 	if (server->overview) {
 		server->overview = false;
 		server->overview_sel = NULL;
+		server->overview_hover_origin = NULL;
+		server->overview_hover_armed = false;
 	}
 	seat_set_focus(server->seat, owner);
 	sitoa_arrange(server);
@@ -1171,6 +1176,12 @@ sitoa_overview_toggle(struct ox_server *server)
 		server->overview_sel = first_visible(server);
 	}
 
+	/* Hover-activation: the origin thumbnail is captured on the first
+	 * pointer motion after the grid opens (see process_cursor_motion), so
+	 * the grid never closes the instant it appears. */
+	server->overview_hover_origin = NULL;
+	server->overview_hover_armed = false;
+
 	/* Thumbnails do not get clicks forwarded to them. */
 	wlr_seat_pointer_clear_focus(server->seat->seat);
 
@@ -1188,6 +1199,7 @@ sitoa_overview_close(struct ox_server *server, bool focus_selected)
 	struct ox_view *sel = server->overview_sel;
 	server->overview = false;
 	server->overview_sel = NULL;
+	server->overview_hover_origin = NULL;
 
 	if (focus_selected && sel != NULL && view_visible(sel)) {
 		seat_set_focus(server->seat, sel);
@@ -1295,6 +1307,8 @@ overview_layout(struct ox_server *server)
 	if (n == 0) {
 		server->overview = false;
 		server->overview_sel = NULL;
+		server->overview_hover_origin = NULL;
+		server->overview_hover_armed = false;
 		return;
 	}
 

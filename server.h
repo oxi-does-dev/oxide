@@ -52,6 +52,10 @@ struct ox_server {
 	struct wl_event_source *assign_timer;
 	bool overview;
 	struct ox_view *overview_sel;
+	/* Thumbnail under the cursor when the grid opened; hover-activation
+	 * only fires after the pointer leaves it. */
+	struct ox_view *overview_hover_origin;
+	bool overview_hover_armed;
 	double axis_accum;
 	struct wlr_box usable_box;
 	/* Next id handed out to a cassette frame (see view::frame_id). */
