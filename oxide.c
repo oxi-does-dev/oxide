@@ -62,6 +62,7 @@
 #include "layer.h"
 #include "sitoa.h"
 #include "output.h"
+#include "rocksy.h"
 #include "seat.h"
 #include "server.h"
 #include "view.h"
@@ -808,6 +809,10 @@ main(int argc, char *argv[])
 		wlr_log(WLR_ERROR, "IPC is unavailable; `oxide msg` will not work");
 	}
 
+	/* The integrated Rocksy Shell: spawned under the socket we just set,
+	 * respawned when it dies, killed on shutdown. */
+	rocksy_startup(&server);
+
 	run_autostart();
 
 #if OXIDE_HAS_XWAYLAND
@@ -831,6 +836,7 @@ main(int argc, char *argv[])
 	wlr_xwayland_destroy(xwayland);
 #endif
 	wl_display_destroy_clients(server.wl_display);
+	rocksy_shutdown(&server);
 
 #if WLR_HAS_DRM_BACKEND
 	if (server.drm_lease_v1) {

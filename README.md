@@ -66,14 +66,22 @@ XKB_DEFAULT_OPTIONS=grp:caps_toggle,caps:shift \
 
 После старта композитор читает `~/.config/oxide/autostart` (по одной
 команде `sh -c` на строку) и запускает команды отдельными сессиями.
-Пример:
+
+Rocksy Shell интегрирован в сам композитор: `oxide` сам спавнит шелл
+(через обёртку `$HOME/bin/rocksy` с её локом от двойного запуска),
+следит за ним и перезапускает при падении (exponential backoff), а на
+выходе прибивает вместе с его хелперами. Отключить — `OXIDE_SHELL=off`,
+задать свою команду — `OXIDE_SHELL='<команда>'`. Если в autostart есть
+строка `rocksy` или `quickshell`, встроенный спавн уступает управление
+шеллу из autostart. Пример autostart:
 
 ```sh
 systemctl --user import-environment WAYLAND_DISPLAY
 systemctl --user start driftshell-clipd
-$HOME/bin/rocksy reload
 command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 ```
+
+`$HOME/bin/rocksy reload` остаётся рабочим и как ручной перезапуск шелла.
 
 ## Горячие клавиши
 

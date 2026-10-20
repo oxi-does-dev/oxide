@@ -132,6 +132,14 @@ _OXIDE_SOCKET_
 _OXIDE_TERMINAL_
 	Terminal spawned by *Super+Return* (default: *kitty*).
 
+_OXIDE_SHELL_
+	Command for the integrated shell (default: the *rocksy* wrapper, which
+	spawns quickshell with the Rocksy Shell config). A command string is run
+	with *sh -c*; *off*, *none* or *0* disables the integrated shell. The
+	shell is respawned with a backoff when it crashes and killed on
+	shutdown. A *rocksy* or *quickshell* line in the autostart file takes
+	precedence and disables the integrated spawn.
+
 _XDG_CONFIG_HOME_
 	Directory containing the *oxide/autostart* file, read once after the
 	compositor and its IPC socket are up. One shell command per line.

@@ -98,6 +98,7 @@ oxide_sources = [
   'layer.c',
   'sitoa.c',
   'output.c',
+  'rocksy.c',
   'seat.c',
   'util.c',
   'view.c',

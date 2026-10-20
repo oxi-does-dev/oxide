@@ -3,6 +3,7 @@
 
 #include "config.h"
 
+#include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/config.h>
 #include <wlr/types/wlr_drm_lease_v1.h>
@@ -60,6 +61,15 @@ struct ox_server {
 	struct wlr_box usable_box;
 	/* Next id handed out to a cassette frame (see view::frame_id). */
 	uint32_t next_frame_id;
+
+	/* Integrated shell (see rocksy.c): quickshell as a tracked child,
+	 * respawned on exit with a backoff. */
+	pid_t shell_pid;
+	struct wl_event_source *shell_sigchld;
+	struct wl_event_source *shell_respawn_timer;
+	struct timespec shell_started;
+	int shell_backoff;
+	bool shell_stopping;
 
 	/* IPC: `oxide msg` (see ipc.c). */
 	struct wl_event_source *ipc_source;
