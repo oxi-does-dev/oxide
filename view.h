@@ -42,6 +42,9 @@ struct ox_view {
 	 * own box instead of filling the usable area. */
 	bool floating;
 	struct wlr_box float_box;
+	/* Relative width of this window inside its tiled frame: 1.0 is the
+	 * default (equal columns), larger values take more space. */
+	double tile_weight;
 	/* Assigned combo: evdev keycode + modifiers, 0 = unbound. */
 	int slot;
 	uint32_t slot_mods;

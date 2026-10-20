@@ -48,12 +48,23 @@ struct ox_seat {
 		OX_GRAB_NONE,
 		OX_GRAB_MOVE,
 		OX_GRAB_RESIZE,
+		OX_GRAB_TILE_RESIZE,
+		OX_GRAB_TILE_MOVE,
 	} grab_mode;
 	struct ox_view *grab_view;
 	uint32_t grab_button;
 	double grab_x, grab_y;
 	struct wlr_box grab_box;
 	uint32_t grab_edges;
+	/* Tile-resize state (OX_GRAB_TILE_RESIZE). */
+	struct ox_view *grab_tile_left;
+	struct ox_view *grab_tile_right;
+	double grab_tile_left_edge;
+	double grab_tile_combined;
+	double grab_tile_weight_sum;
+	/* Tile-move state (OX_GRAB_TILE_MOVE). */
+	struct ox_view *grab_tile_moved;
+	struct ox_view *grab_tile_last_target;
 
 	int32_t touch_id;
 	double touch_lx;

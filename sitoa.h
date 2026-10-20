@@ -121,4 +121,12 @@ void sitoa_float_end(struct ox_view *view);
 void sitoa_view_commit(struct ox_view *view);
 
 bool view_visible(struct ox_view *view);
+
+/* Layout helpers used by seat.c for tile resize/move. */
+void sitoa_geometry(struct ox_server *server, struct wlr_box *usable, struct wlr_box *full);
+struct wlr_box frame_cell(struct ox_server *server, struct ox_view *view, const struct wlr_box *usable);
+int frame_index(struct ox_server *server, struct ox_view *view);
+int frame_scene_x(struct ox_server *server, int i, const struct wlr_box *usable);
+
+
 #endif

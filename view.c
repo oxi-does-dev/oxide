@@ -329,6 +329,7 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->overview_scale = 1.0;
 	view->floating = false;
 	view->fullscreen = false;
+	view->tile_weight = 1.0;
 }
 
 struct ox_view *

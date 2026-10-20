@@ -119,7 +119,7 @@ sitoa_slot_label(struct ox_view *view, char *out, size_t len)
 
 /* The layer code keeps the usable area up to date; fall back to the full
  * output layout before any surface or output exists. */
-static void
+void
 sitoa_geometry(struct ox_server *server, struct wlr_box *usable, struct wlr_box *full)
 {
 	*usable = server->usable_box;
@@ -210,7 +210,7 @@ current_view(struct ox_server *server)
 /* Views with the same frame_id form one frame.  Members are kept
  * contiguous on the strip, so frames can be walked by frame_id changes. */
 
-static int
+int
 frame_index(struct ox_server *server, struct ox_view *view)
 {
 	int idx = -1;
@@ -294,22 +294,6 @@ frame_tiled_count(struct ox_server *server, uint32_t id)
 }
 
 static int
-frame_tiled_pos(struct ox_server *server, struct ox_view *view)
-{
-	int pos = 0;
-	struct ox_view *v;
-	wl_list_for_each (v, &server->strip, strip_link) {
-		if (v == view) {
-			return pos;
-		}
-		if (v->frame_id == view->frame_id && view_tiled(v)) {
-			pos++;
-		}
-	}
-	return 0;
-}
-
-static int
 frame_visible_count(struct ox_server *server, uint32_t id)
 {
 	int n = 0;
@@ -340,7 +324,7 @@ frame_visible_pos(struct ox_server *server, struct ox_view *view)
 
 /* Cell of a tiled window inside its frame: members split the usable area
  * into equal columns.  A window alone in its frame gets the whole area. */
-static struct wlr_box
+struct wlr_box
 frame_cell(struct ox_server *server, struct ox_view *view, const struct wlr_box *usable)
 {
 	struct wlr_box cell = *usable;
@@ -348,14 +332,45 @@ frame_cell(struct ox_server *server, struct ox_view *view, const struct wlr_box 
 	if (n <= 1) {
 		return cell;
 	}
-	int pos = frame_tiled_pos(server, view);
-	cell.x = usable->x + usable->width * pos / n;
-	cell.width = usable->x + usable->width * (pos + 1) / n - cell.x;
+	/* Weighted columns: equal weights (1.0) give the old equal split,
+	 * but a resize drag can skew the weights of two neighbours. */
+	double total = 0.0;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id == view->frame_id && view_tiled(v)) {
+			if (v->tile_weight <= 0.0) {
+				v->tile_weight = 1.0;
+			}
+			total += v->tile_weight;
+		}
+	}
+	if (total <= 0.0) {
+		total = (double) n;
+	}
+
+	double before = 0.0;
+	wl_list_for_each (v, &server->strip, strip_link) {
+		if (v->frame_id != view->frame_id || !view_tiled(v)) {
+			continue;
+		}
+		if (v == view) {
+			break;
+		}
+		before += v->tile_weight;
+	}
+
+	double after = before + view->tile_weight;
+	cell.x = usable->x + (int) lround(usable->width * before / total);
+	int x2 = usable->x + (int) lround(usable->width * after / total);
+	cell.width = x2 - cell.x;
+	if (cell.width < 1) {
+		cell.width = 1;
+	}
 	return cell;
 }
 
 /* Scene position of frame |i| taking the strip scroll offset into account. */
-static int
+int
 frame_scene_x(struct ox_server *server, int i, const struct wlr_box *usable)
 {
 	return usable->x + (int) nearbyint((double) i * usable->width - server->strip_offset);

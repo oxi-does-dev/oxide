@@ -1187,6 +1187,118 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
 
+/* ── Tiled-frame resize/move helpers ─────────────────────────────────── */
+
+static void
+tile_view_rect(struct ox_server *server, struct ox_view *view, struct wlr_box *out)
+{
+	struct wlr_box usable, full;
+	sitoa_geometry(server, &usable, &full);
+	struct wlr_box cell = frame_cell(server, view, &usable);
+	int i = frame_index(server, view);
+	int x = (i >= 0) ? frame_scene_x(server, i, &usable) : usable.x;
+	x += cell.x - usable.x;
+	out->x = x;
+	out->y = usable.y;
+	out->width = cell.width;
+	out->height = usable.height;
+}
+
+/* Is the pointer over the vertical divider between two tiled windows in
+ * the same frame?  Returns the left and right neighbours. */
+static bool
+tile_resize_pair(struct ox_server *server, double x, struct ox_view **left, struct ox_view **right)
+{
+	*left = NULL;
+	*right = NULL;
+	struct ox_view *view;
+	wl_list_for_each (view, &server->strip, strip_link) {
+		if (!view_visible(view) || view->floating || view->fullscreen) {
+			continue;
+		}
+		struct wlr_box box;
+		tile_view_rect(server, view, &box);
+		if (x < box.x + box.width - 6 || x > box.x + box.width + 6) {
+			continue;
+		}
+		struct ox_view *next = NULL;
+		struct ox_view *v;
+		bool found = false;
+		wl_list_for_each (v, &server->strip, strip_link) {
+			if (v == view) {
+				found = true;
+				continue;
+			}
+			if (!found) {
+				continue;
+			}
+			if (!view_visible(v) || v->floating || v->fullscreen) {
+				continue;
+			}
+			if (v->frame_id != view->frame_id) {
+				break;
+			}
+			next = v;
+			break;
+		}
+		if (next != NULL) {
+			struct wlr_box lb, rb;
+			tile_view_rect(server, view, &lb);
+			tile_view_rect(server, next, &rb);
+			wlr_log(WLR_INFO, "tile_resize_pair: FOUND left=%d (rightedge=%d) right=%d (leftedge=%d)",
+				view->id, lb.x + lb.width, next->id, rb.x);
+			*left = view;
+			*right = next;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+seat_begin_tile_resize(struct ox_seat *seat, struct ox_view *left, struct ox_view *right)
+{
+	struct ox_server *server = seat->server;
+	struct wlr_box lbox, rbox;
+	tile_view_rect(server, left, &lbox);
+	tile_view_rect(server, right, &rbox);
+
+	seat->grab_mode = OX_GRAB_TILE_RESIZE;
+	seat->grab_view = left;
+	seat->grab_button = BTN_LEFT;
+	seat->grab_x = seat->cursor->x;
+	seat->grab_y = seat->cursor->y;
+	seat->grab_tile_left = left;
+	seat->grab_tile_right = right;
+	seat->grab_tile_left_edge = lbox.x;
+	seat->grab_tile_combined = (rbox.x + rbox.width) - lbox.x;
+	double S = left->tile_weight + right->tile_weight;
+	if (S <= 0.0) {
+		S = 2.0;
+	}
+	seat->grab_tile_weight_sum = S;
+	seat->grab_edges = 0;
+	if (left != server->focused) {
+		seat_set_focus(seat, left);
+	}
+}
+
+static void
+seat_begin_tile_move(struct ox_seat *seat, struct ox_view *view)
+{
+	seat->grab_mode = OX_GRAB_TILE_MOVE;
+	seat->grab_view = view;
+	seat->grab_button = BTN_LEFT;
+	seat->grab_x = seat->cursor->x;
+	seat->grab_y = seat->cursor->y;
+	seat->grab_tile_moved = view;
+	seat->grab_tile_last_target = NULL;
+	seat->grab_edges = 0;
+	if (view != seat->server->focused) {
+		seat_set_focus(seat, view);
+	}
+}
+
 #define OX_GRAB_MIN_W 160
 #define OX_GRAB_MIN_H 100
 
@@ -1249,6 +1361,60 @@ seat_update_grab(struct ox_seat *seat)
 		return;
 	}
 
+	if (seat->grab_mode == OX_GRAB_TILE_RESIZE) {
+		struct ox_server *server = seat->server;
+		struct ox_view *l = seat->grab_tile_left;
+		struct ox_view *r = seat->grab_tile_right;
+		if (l == NULL || r == NULL) {
+			return;
+		}
+		double left_edge = seat->grab_tile_left_edge;
+		double combined = seat->grab_tile_combined;
+		double min_px = 80.0;
+		double border = seat->cursor->x;
+		if (border < left_edge + min_px) {
+			border = left_edge + min_px;
+		}
+		if (border > left_edge + combined - min_px) {
+			border = left_edge + combined - min_px;
+		}
+		double new_left = border - left_edge;
+		if (combined <= 0.0) {
+			return;
+		}
+		double f = new_left / combined;
+		double S = seat->grab_tile_weight_sum;
+		l->tile_weight = S * f;
+		r->tile_weight = S * (1.0 - f);
+		if (l->tile_weight < 0.1) {
+			l->tile_weight = 0.1;
+		}
+		if (r->tile_weight < 0.1) {
+			r->tile_weight = 0.1;
+		}
+		sitoa_arrange(server);
+		return;
+	}
+
+	if (seat->grab_mode == OX_GRAB_TILE_MOVE) {
+		struct ox_server *server = seat->server;
+		struct ox_view *moved = seat->grab_tile_moved;
+		if (moved == NULL) {
+			return;
+		}
+		double sx, sy;
+		struct wlr_surface *surface = NULL;
+		struct ox_view *hit = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+		if (hit != NULL && view_visible(hit) && hit != moved && hit->frame_id == moved->frame_id &&
+		    hit != seat->grab_tile_last_target) {
+			wl_list_remove(&moved->strip_link);
+			wl_list_insert(&hit->strip_link, &moved->strip_link);
+			seat->grab_tile_last_target = hit;
+			sitoa_arrange(server);
+		}
+		return;
+	}
+
 	double dx = seat->cursor->x - seat->grab_x;
 	double dy = seat->cursor->y - seat->grab_y;
 	struct wlr_box box = seat->grab_box;
@@ -1256,7 +1422,7 @@ seat_update_grab(struct ox_seat *seat)
 	if (seat->grab_mode == OX_GRAB_MOVE) {
 		box.x += (int) lround(dx);
 		box.y += (int) lround(dy);
-	} else {
+	} else if (seat->grab_mode == OX_GRAB_RESIZE) {
 		if (seat->grab_edges & WLR_EDGE_LEFT) {
 			box.x += (int) lround(dx);
 			box.width -= (int) lround(dx);
@@ -1281,6 +1447,8 @@ seat_update_grab(struct ox_seat *seat)
 			}
 			box.height = OX_GRAB_MIN_H;
 		}
+	} else {
+		return;
 	}
 
 	if (box.x == view->float_box.x && box.y == view->float_box.y && box.width == view->float_box.width &&
@@ -1294,12 +1462,23 @@ static void
 seat_end_grab(struct ox_seat *seat)
 {
 	struct ox_view *view = seat->grab_view;
+	enum ox_grab_mode mode = seat->grab_mode;
 	seat->grab_mode = OX_GRAB_NONE;
 	seat->grab_view = NULL;
 	seat->grab_button = 0;
 	seat->grab_edges = 0;
+	seat->grab_tile_left = NULL;
+	seat->grab_tile_right = NULL;
+	seat->grab_tile_moved = NULL;
+	seat->grab_tile_last_target = NULL;
 	if (view != NULL && view->on_stage) {
-		sitoa_float_end(view);
+		if (mode == OX_GRAB_MOVE || mode == OX_GRAB_RESIZE) {
+			sitoa_float_end(view);
+		} else if (mode == OX_GRAB_TILE_RESIZE) {
+			sitoa_arrange(seat->server);
+		} else {
+			sitoa_arrange(seat->server);
+		}
 	}
 }
 
@@ -1314,6 +1493,10 @@ seat_cancel_grab(struct ox_seat *seat, struct ox_view *view)
 	seat->grab_view = NULL;
 	seat->grab_button = 0;
 	seat->grab_edges = 0;
+	seat->grab_tile_left = NULL;
+	seat->grab_tile_right = NULL;
+	seat->grab_tile_moved = NULL;
+	seat->grab_tile_last_target = NULL;
 }
 
 static void
@@ -1341,6 +1524,31 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 	}
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		/* Tile resize: drag the divider between two tiled windows in the
+		 * same frame (no modifier needed). */
+		if (event->button == BTN_LEFT && seat->grab_mode == OX_GRAB_NONE) {
+			struct ox_view *tl = NULL, *tr = NULL;
+			if (tile_resize_pair(server, seat->cursor->x, &tl, &tr)) {
+				seat_begin_tile_resize(seat, tl, tr);
+				seat->swallow_button = true;
+				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+				return;
+			}
+		}
+		/* Tile move: Super+left on a tiled window reorders it within
+		 * its frame. */
+		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && event->button == BTN_LEFT &&
+		    seat->grab_mode == OX_GRAB_NONE) {
+			double sx, sy;
+			struct wlr_surface *surface = NULL;
+			struct ox_view *view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+			if (view != NULL && view_is_managed(view) && !view->floating && !view->fullscreen) {
+				seat_begin_tile_move(seat, view);
+				seat->swallow_button = true;
+				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+				return;
+			}
+		}
 		/* Super+left drags a view around, Super+right resizes it. */
 		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && seat->grab_mode == OX_GRAB_NONE &&
 		    (event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
@@ -1482,6 +1690,15 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 			}
 			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+
+			/* Resize affordance on the divider between two tiled
+			 * windows in the same frame. */
+			if (!server->overview) {
+				struct ox_view *tl = NULL, *tr = NULL;
+				if (tile_resize_pair(server, seat->cursor->x, &tl, &tr)) {
+					wlr_cursor_set_xcursor(seat->cursor, server->xcursor_manager, "ew-resize");
+				}
+			}
 		}
 	}
 
