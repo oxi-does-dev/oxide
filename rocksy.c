@@ -206,7 +206,16 @@ autostart_manages_shell(void)
 
 	char line[2048];
 	while (fgets(line, sizeof line, file) != NULL) {
-		if (strstr(line, "rocksy") != NULL || strstr(line, "quickshell") != NULL) {
+		/* Skip whitespace and comments: a commented-out `rocksy reload`
+		 * is a documentation, not a running shell. */
+		char *p = line;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '#' || *p == '\0') {
+			continue;
+		}
+		if (strstr(p, "rocksy") != NULL || strstr(p, "quickshell") != NULL) {
 			fclose(file);
 			return true;
 		}
