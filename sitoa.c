@@ -440,9 +440,8 @@ sitoa_init(struct ox_server *server)
 	server->focused = NULL;
 	server->overview = false;
 	server->overview_sel = NULL;
-	server->overview_hover_origin = NULL;
-	server->overview_hover_armed = false;
-	server->overview_hover_armed = false;
+	server->overview_hover_target = NULL;
+	server->overview_hover_since = 0;
 	server->axis_accum = 0.0;
 
 	/* Layer-shell trees in stacking order around the strip tree. */
@@ -840,8 +839,8 @@ sitoa_slot_press(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
 	if (server->overview) {
 		server->overview = false;
 		server->overview_sel = NULL;
-		server->overview_hover_origin = NULL;
-		server->overview_hover_armed = false;
+		server->overview_hover_target = NULL;
+		server->overview_hover_since = 0;
 	}
 	seat_set_focus(server->seat, owner);
 	sitoa_arrange(server);
@@ -1194,8 +1193,8 @@ sitoa_overview_toggle(struct ox_server *server)
 	/* Hover-activation: the origin thumbnail is captured on the first
 	 * pointer motion after the grid opens (see process_cursor_motion), so
 	 * the grid never closes the instant it appears. */
-	server->overview_hover_origin = NULL;
-	server->overview_hover_armed = false;
+	server->overview_hover_target = NULL;
+	server->overview_hover_since = 0;
 
 	/* Thumbnails do not get clicks forwarded to them. */
 	wlr_seat_pointer_clear_focus(server->seat->seat);
@@ -1214,7 +1213,8 @@ sitoa_overview_close(struct ox_server *server, bool focus_selected)
 	struct ox_view *sel = server->overview_sel;
 	server->overview = false;
 	server->overview_sel = NULL;
-	server->overview_hover_origin = NULL;
+	server->overview_hover_target = NULL;
+	server->overview_hover_since = 0;
 
 	if (focus_selected && sel != NULL && view_visible(sel)) {
 		seat_set_focus(server->seat, sel);
@@ -1322,8 +1322,8 @@ overview_layout(struct ox_server *server)
 	if (n == 0) {
 		server->overview = false;
 		server->overview_sel = NULL;
-		server->overview_hover_origin = NULL;
-		server->overview_hover_armed = false;
+		server->overview_hover_target = NULL;
+		server->overview_hover_since = 0;
 		return;
 	}
 
