@@ -1,0 +1,21 @@
+# oxide live-reload: как перезапускать окна восстановленной сессии.
+# Формат: app_id [пробелы/TAB] команда (остальное после app_id — shell-строка).
+# Если app_id нет в файле — команда = самому app_id (ра스павнится как есть).
+# Комментарии — строки с #.
+
+chromium		chromium --restore-last-session
+Chromium		chromium
+foot			foot
+kitty			kitty
+alacritty		alacritty
+thunar			thunar
+Thunar			thunar
+libreoffice		soffice
+LibreOffice		soffice
+soffice			soffice
+firefox			firefox
+code			code
+kate			kate
+pavucontrol		pavucontrol
+org.telegram.desktop		/usr/bin/Telegram
+oneclient_app		oneclient_app

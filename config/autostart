@@ -1,0 +1,19 @@
+# Команды, которые oxide запускает после старта (по одной sh -c на строку).
+# Аналог autostart из ~/.config/driftwm/config.toml.
+
+# Окружение для user-юнитов и вотчер буфера (cliphist → ~/.local/share/roksi).
+systemctl --user import-environment WAYLAND_DISPLAY 2>/dev/null || true
+systemctl --user start driftshell-clipd 2>/dev/null || true
+
+# Rocksy Shell: с этого коммита интегрирован в сам oxide (spawn+respawn).
+# Ручной перезапуск при желании: rocksy reload
+# $HOME/bin/rocksy reload
+
+# Обои (tgp — трей-приложение, как в driftwm).
+command -v tgp >/dev/null 2>&1 && (pgrep -x tgp >/dev/null || setsid -f tgp)
+
+# VoXbuddy: будильник «Эй Окси»/«Окей Гугл» → голосовой промпт в AI-панель.
+# Дубли не страшны:однофлажковой flock внутри скрипта старый инстанс жив,
+# свежий самоубьётся строкой «already running, exit». Автозапуск всегда
+# корректен и после exec-reload, и после полного рестарта.
+setsid -f "$HOME/bin/voxbuddy" &
