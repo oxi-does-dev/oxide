@@ -16,6 +16,7 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
+#include "sitoa.h"
 #include "layer.h"
 #include "server.h"
 #include "view.h"
@@ -118,6 +119,15 @@ static struct ox_xdg_shell_view *
 xdg_shell_view_from_view(struct ox_view *view)
 {
 	return (struct ox_xdg_shell_view *) view;
+}
+
+const char *
+ox_view_app_id(struct ox_view *view)
+{
+	if (view->type != OXIDE_XDG_SHELL_VIEW) {
+		return NULL;
+	}
+	return xdg_shell_view_from_view(view)->xdg_toplevel->app_id;
 }
 
 static char *
@@ -302,6 +312,9 @@ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
 	if (xdg_shell_view->xdg_toplevel->base->surface->mapped) {
 		wlr_foreign_toplevel_handle_v1_set_fullscreen(xdg_shell_view->view.foreign_toplevel_handle,
 							      xdg_shell_view->xdg_toplevel->current.fullscreen);
+		/* Диалог коммитнул контент после пустой карты: принимает
+		 * свой натуральный размер вместо fallback-бокса. */
+		sitoa_float_adopt_natural(&xdg_shell_view->view);
 	}
 
 	if (xdg_shell_view->xdg_toplevel->base->initial_commit) {

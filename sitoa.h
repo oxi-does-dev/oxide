@@ -49,6 +49,17 @@ void sitoa_view_unmapped(struct ox_view *view);
 /* Configure a view to its box (used on the initial commit). */
 void sitoa_place_view(struct ox_view *view);
 
+/* Принять натуральный размер плавающего окна с пустой геометрией на
+ * карте: вызывается из commit-путей xdg/xwayland. */
+void sitoa_float_adopt_natural(struct ox_view *view);
+
+/* Live reload: сохранение сессии, exec-перезапуск и восстановление. */
+void sitoa_session_save(struct ox_server *server);
+void sitoa_restore_load(struct ox_server *server);
+void sitoa_restore_spawn_all(struct ox_server *server);
+bool sitoa_restore_consume(struct ox_view *view);
+void sitoa_reload(struct ox_server *server);
+
 /* Recompute the layout (frame positions) and broadcast the state. */
 void sitoa_arrange(struct ox_server *server);
 
@@ -108,6 +119,9 @@ void sitoa_slot_label(struct ox_view *view, char *buf, size_t len);
 /* Grid overview (Super+W). */
 bool sitoa_overview_active(struct ox_server *server);
 void sitoa_overview_toggle(struct ox_server *server);
+/* Pick under the cursor: hovered thumbnail embiggens (grows to the
+ * selected size) and becomes the selection; NULL shrinks back. */
+void sitoa_overview_hover(struct ox_server *server, struct ox_view *view);
 void sitoa_overview_close(struct ox_server *server, bool focus_selected);
 void sitoa_overview_move(struct ox_server *server, int dx, int dy);
 bool sitoa_overview_click(struct ox_server *server, double lx, double ly);

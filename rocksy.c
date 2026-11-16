@@ -146,11 +146,26 @@ shell_sigchld(int signal, void *data)
 		      (now.tv_nsec - server->shell_started.tv_nsec) / 1000000;
 
 	if (WIFSIGNALED(status)) {
+		int sig = WTERMSIG(status);
 		wlr_log(WLR_ERROR, "Rocksy shell died from signal %d after %ld ms",
-			WTERMSIG(status), uptime);
+			sig, uptime);
+		/* SIGTERM/SIGINT/SIGHUP mean `rocksy stop` or `rocksy reload`,
+		 * not a crash. Respawning would fight the user (and reload
+		 * starts its own shell right after). */
+		if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) {
+			return 0;
+		}
 	} else if (WIFEXITED(status)) {
+		int code = WEXITSTATUS(status);
 		wlr_log(WLR_ERROR, "Rocksy shell exited with status %d after %ld ms",
-			WEXITSTATUS(status), uptime);
+			code, uptime);
+		/* Clean exit: `rocksy stop`, or the wrapper found a shell already
+		 * running (manual `rocksy` / `rocksy reload`) and exited 0.
+		 * Respawn only on abnormal exits, otherwise this spins forever:
+		 * each respawn sees the live shell, exits 0, and is respawned. */
+		if (code == 0) {
+			return 0;
+		}
 	}
 
 	if (server->shell_stopping) {

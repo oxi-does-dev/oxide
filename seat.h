@@ -81,6 +81,13 @@ struct ox_seat {
 	struct wl_listener request_set_cursor;
 	struct wl_listener request_set_selection;
 	struct wl_listener request_set_primary_selection;
+
+	/* Wayland pointer lock/confine.  A locked pointer is what games
+	 * (Minecraft/GLFW) use to hide the cursor and get unbounded relative
+	 * motion.  Without it the cursor walks to the screen edge and the
+	 * camera stops turning. */
+	struct wlr_pointer_constraint_v1 *active_constraint;
+	struct wl_list constraints; // ox_pointer_constraint::link
 };
 
 struct ox_keyboard_group {
@@ -133,4 +140,5 @@ bool seat_switch_layout(struct ox_seat *seat, int direction);
 void seat_sync_layout(struct ox_seat *seat);
 
 void handle_request_set_shape(struct wl_listener *listener, void *data);
+void handle_new_pointer_constraint(struct wl_listener *listener, void *data);
 #endif

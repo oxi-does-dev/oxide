@@ -30,7 +30,8 @@ A focused fullscreen window is raised above the top layer.
 Every managed window owns a frame the size of the usable area; frames follow
 each other horizontally and never overlap, and focus changes slide the strip
 to the focused frame. *Super+F* toggles true fullscreen (covering layer-shell
-panels), *Super+C* puts the window back into its frame, and
+panels), *Super+C* centres a floating window — or a pair of neighbouring
+floats as one group, if the two fit the working area together — and
 *Super+Alt+Space* toggles floating, where *Super+Left mouse button* drags the
 window and *Super+Right mouse button* resizes it from the nearest corner;
 floating is the only state in which windows may overlap. A window in its

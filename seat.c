@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <xkbcommon/xkbcommon.h>
@@ -28,6 +29,7 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard_group.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_scene.h>
@@ -563,6 +565,12 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			sitoa_toggle_floating(server);
 			return true;
 		}
+		/* Super+Alt+R — live reload: сохранить сессию и перезапустить
+		 * композитор тем же PID, окна вернутся сами. */
+		if (keycode == KEY_R && !shift && !ctrl) {
+			sitoa_reload(server);
+			return true;
+		}
 		/* Super+Alt+Left/Right moves the window into the neighbouring
 		 * frame (two windows share it, tiled); Super+Alt+Down pulls it
 		 * back out into a frame of its own. */
@@ -613,6 +621,11 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		ox_signal("launcher");
 		return true;
 	case KEY_V:
+		if (shift) {
+			/* Диктовка: сказал — текст печатается в активное окно. */
+			ox_spawn_home(".local/bin/vox-capture", "--wtype");
+			return true;
+		}
 		ox_signal("clipboard");
 		return true;
 	case KEY_A:
@@ -636,6 +649,11 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_S:
 		if (shift) {
+			/* Сетку (Super+W) — долой: slurp читает экран как есть,
+			 * миниатюры попадут в скрин с украденными координатами. */
+			if (server->overview) {
+				sitoa_overview_close(server, false);
+			}
 			ox_spawn_home(".local/bin/driftshell-shot", NULL);
 			return true;
 		}
@@ -643,6 +661,9 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_R:
 		if (shift) {
+			if (server->overview) {
+				sitoa_overview_close(server, false);
+			}
 			ox_spawn_home(".local/bin/driftshell-record", NULL);
 			return true;
 		}
@@ -658,7 +679,14 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		}
 		return false;
 	case KEY_L:
-		ox_spawn("swaylock -f -c 0a0f0f --grace-sec 2 -K");
+		/* Rice-lock: integrated shell draws the lock surface
+		 * (ext_session_lock_v1 + PAM).  If the shell is down, fall back
+		 * to swaylock. */
+		if (server->shell_pid > 0 && kill(server->shell_pid, 0) == 0) {
+			ox_signal("lock");
+		} else {
+			ox_spawn("swaylock -f -c 0a0f0f --grace-sec 2 -K");
+		}
 		return true;
 	case KEY_LEFT:
 	case KEY_K:
@@ -666,7 +694,6 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_RIGHT:
 	case KEY_J:
-	case KEY_TAB:
 		sitoa_cycle(server, shift ? -1 : 1);
 		return true;
 	default:
@@ -717,12 +744,10 @@ handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t
 		return handle_logo_keybinding(server, keycode, modifiers);
 	}
 
-	/* Alt+Tab cycles the windows, like in driftwm.  Match the keycode so
-	 * that the binding survives a layout switch as well. */
-	if ((modifiers & WLR_MODIFIER_ALT) != 0 && keycode == KEY_TAB) {
-		sitoa_cycle(server, (modifiers & WLR_MODIFIER_SHIFT) ? -1 : 1);
-		return true;
-	}
+	/* Tab (with or without Alt/Super) is deliberately NOT a window-switch
+	 * binding: games use Tab for inventory and Alt for offhand, so every
+	 * Tab combo falls through to the client.  Windows are cycled with
+	 * Super+J/K or Super+arrows only. */
 
 	for (int i = 0; i < nsyms; i++) {
 		xkb_keysym_t sym = syms[i];
@@ -1160,10 +1185,9 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	}
 
 	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
-	if (!rotate && event->source == WL_POINTER_AXIS_SOURCE_FINGER &&
-	    event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-		rotate = true;
-	}
+	/* Без Super НЕ крутим: горизонтальный свайп двумя пальцами
+	 * срабатывал от случайных касаний у края тачпада — окна
+	 * «сами» перескакивали. */
 
 	if (rotate) {
 		server->axis_accum += event->delta;
@@ -1616,6 +1640,175 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 	wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 }
 
+/* ── Pointer constraints (games / remote desktops) ────────────────────
+ *
+ * Wayland clients cannot warp the pointer themselves.  A game that wants
+ * mouse-look asks for a locked pointer: it hides the cursor and consumes
+ * relative motion.  The compositor has to keep the pointer inside the
+ * constraint region, otherwise the cursor reaches an output edge and the
+ * camera stops turning.  We also use the client's cursor hint (or the
+ * surface centre) when the lock is released, so opening Minecraft's
+ * inventory puts the cursor in the middle of the screen again. */
+
+struct ox_pointer_constraint {
+	struct ox_seat *seat;
+	struct wlr_pointer_constraint_v1 *constraint;
+	struct wl_list link; // ox_seat::constraints
+	struct wl_listener destroy;
+	struct wl_listener set_region;
+};
+
+static void
+seat_warp_to_constraint(struct ox_seat *seat, struct wlr_pointer_constraint_v1 *constraint)
+{
+	if (constraint == NULL || constraint->surface == NULL) {
+		return;
+	}
+
+	struct ox_view *view = view_from_wlr_surface(constraint->surface);
+	if (view == NULL || view->wlr_surface != constraint->surface) {
+		return;
+	}
+
+	double sx, sy;
+	if (constraint->current.cursor_hint.enabled) {
+		sx = constraint->current.cursor_hint.x;
+		sy = constraint->current.cursor_hint.y;
+	} else {
+		sx = constraint->surface->current.width / 2.0;
+		sy = constraint->surface->current.height / 2.0;
+	}
+
+	double lx = view->lx + sx;
+	double ly = view->ly + sy;
+	wlr_log(WLR_INFO, "ox: warp-constraint %p %s hint %s (%.0f, %.0f) -> (%.0f, %.0f)",
+		constraint,
+		constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED ? "locked" : "confined",
+		constraint->current.cursor_hint.enabled ? "on" : "off",
+		constraint->current.cursor_hint.x,
+		constraint->current.cursor_hint.y,
+		sx, sy);
+	if (!wlr_cursor_warp(seat->cursor, NULL, lx, ly)) {
+		/* The hint can be outside the output during a resize; fall
+		 * back to the middle of the view. */
+		lx = view->lx + constraint->surface->current.width / 2.0;
+		ly = view->ly + constraint->surface->current.height / 2.0;
+		wlr_cursor_warp(seat->cursor, NULL, lx, ly);
+		sx = constraint->surface->current.width / 2.0;
+		sy = constraint->surface->current.height / 2.0;
+	}
+
+	/* Keep the seat's idea of the pointer position in sync without
+	 * emitting a synthetic motion event to the client. */
+	wlr_seat_pointer_warp(constraint->seat, sx, sy);
+}
+
+static void
+seat_constrain(struct ox_seat *seat, struct wlr_pointer_constraint_v1 *constraint)
+{
+	if (seat->active_constraint == constraint) {
+		return;
+	}
+
+	if (seat->active_constraint != NULL) {
+		wlr_pointer_constraint_v1_send_deactivated(seat->active_constraint);
+	}
+
+	seat->active_constraint = constraint;
+	if (constraint == NULL) {
+		return;
+	}
+
+	wlr_pointer_constraint_v1_send_activated(constraint);
+	seat_warp_to_constraint(seat, constraint);
+}
+
+static void
+handle_pointer_constraint_set_region(struct wl_listener *listener, void *data)
+{
+	struct ox_pointer_constraint *pc = wl_container_of(listener, pc, set_region);
+	if (pc->seat->active_constraint == pc->constraint &&
+	    pc->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+		seat_warp_to_constraint(pc->seat, pc->constraint);
+	}
+}
+
+static void
+handle_pointer_constraint_destroy(struct wl_listener *listener, void *data)
+{
+	struct ox_pointer_constraint *pc = wl_container_of(listener, pc, destroy);
+	struct ox_seat *seat = pc->seat;
+	struct wlr_pointer_constraint_v1 *constraint = pc->constraint;
+
+	wl_list_remove(&pc->set_region.link);
+	wl_list_remove(&pc->destroy.link);
+	wl_list_remove(&pc->link);
+
+	wlr_log(WLR_INFO, "ox: constraint %p destroyed (%s)",
+		constraint, seat->active_constraint == constraint ? "was active" : "not active");
+
+	if (seat->active_constraint == constraint) {
+		/* Opening the inventory destroys the lock; leave the cursor
+		 * where the game expects it (usually the centre). */
+		seat_warp_to_constraint(seat, constraint);
+		seat->active_constraint = NULL;
+	}
+
+	free(pc);
+}
+
+void
+handle_new_pointer_constraint(struct wl_listener *listener, void *data)
+{
+	struct ox_server *server = wl_container_of(listener, server, new_pointer_constraint);
+	struct wlr_pointer_constraint_v1 *constraint = data;
+	struct ox_seat *seat = server->seat;
+
+	if (seat == NULL || constraint->seat != seat->seat) {
+		return;
+	}
+
+	struct ox_pointer_constraint *pc = calloc(1, sizeof(*pc));
+	if (pc == NULL) {
+		return;
+	}
+	pc->seat = seat;
+	pc->constraint = constraint;
+	pc->destroy.notify = handle_pointer_constraint_destroy;
+	wl_signal_add(&constraint->events.destroy, &pc->destroy);
+	pc->set_region.notify = handle_pointer_constraint_set_region;
+	wl_signal_add(&constraint->events.set_region, &pc->set_region);
+	wl_list_insert(&seat->constraints, &pc->link);
+
+	wlr_log(WLR_INFO, "ox: new constraint %p %s surface=%p %dx%d focused=%s",
+		constraint,
+		constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED ? "locked" : "confined",
+		(void *)constraint->surface,
+		constraint->surface ? constraint->surface->current.width : 0,
+		constraint->surface ? constraint->surface->current.height : 0,
+		seat->seat->keyboard_state.focused_surface == constraint->surface ? "yes" : "no");
+
+	/* Closing the inventory creates a fresh lock while the game is
+	 * already focused; activate it immediately instead of waiting for
+	 * another focus change. */
+	if (seat->seat->keyboard_state.focused_surface == constraint->surface) {
+		seat_constrain(seat, constraint);
+	}
+}
+
+static void
+seat_drop_constraints(struct ox_seat *seat)
+{
+	struct ox_pointer_constraint *pc, *tmp;
+	wl_list_for_each_safe (pc, tmp, &seat->constraints, link) {
+		wl_list_remove(&pc->destroy.link);
+		wl_list_remove(&pc->set_region.link);
+		wl_list_remove(&pc->link);
+		free(pc);
+	}
+	seat->active_constraint = NULL;
+}
+
 static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
@@ -1633,7 +1826,7 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 			struct wlr_surface *surface = NULL;
 			struct ox_view *hit = desktop_view_at(server, seat->cursor->x,
 							     seat->cursor->y, &surface, &sx, &sy);
-			server->overview_sel = hit;
+			sitoa_overview_hover(server, hit);
 		}
 
 		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
@@ -1644,6 +1837,15 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 		seat_update_grab(seat);
 		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 		return;
+	}
+
+	/* A locked pointer must never reach an output edge.  Warp back to
+	 * the client's hint before hit-testing, so the game stays under the
+	 * pointer and the bar does not get spurious hover events. */
+	if (seat->active_constraint != NULL &&
+	    seat->active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+	    (dx != 0 || dy != 0)) {
+		seat_warp_to_constraint(seat, seat->active_constraint);
 	}
 
 	double sx, sy;
@@ -1662,18 +1864,10 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 		if (!view) {
 			wlr_seat_pointer_clear_focus(wlr_seat);
 		} else {
-			/* Focus follows the pointer: touching a window focuses
-			 * it, no click needed.  Synthetic motions (time_msec
-			 * -1, e.g. from seat_set_focus) must not re-enter, and
-			 * while a combo is being assigned the target must not
-			 * change under the cursor. */
+			/* Фокус — только по клику и клавишам. Hover-фокус
+			 * возвращал фокус окну под курсором от любого дрожания
+			 * тачпада — переключение «не срабатывало». */
 			struct ox_server *server = seat->server;
-			if (time_msec != (uint32_t) -1 && !server->assign_armed &&
-			    view != server->focused &&
-			    (server->focused == NULL ||
-			     !view_is_transient_for(server->focused, view))) {
-				seat_set_focus(seat, view);
-			}
 			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
 
@@ -1853,6 +2047,7 @@ handle_destroy(struct wl_listener *listener, void *data)
 	wl_list_for_each_safe (touch, touch_tmp, &seat->touch, link) {
 		handle_touch_destroy(&touch->destroy, NULL);
 	}
+	seat_drop_constraints(seat);
 	wl_list_remove(&seat->new_input.link);
 
 	if (seat->cursor) {
@@ -1877,6 +2072,7 @@ seat_create(struct ox_server *server, struct wlr_backend *backend)
 		return NULL;
 	}
 	seat->server = server;
+	seat->seat->data = seat;
 	seat->destroy.notify = handle_destroy;
 	wl_signal_add(&seat->seat->events.destroy, &seat->destroy);
 
@@ -1920,6 +2116,7 @@ seat_create(struct ox_server *server, struct wlr_backend *backend)
 	wl_list_init(&seat->keyboard_groups);
 	wl_list_init(&seat->pointers);
 	wl_list_init(&seat->touch);
+	wl_list_init(&seat->constraints);
 
 	seat->new_input.notify = handle_new_input;
 	wl_signal_add(&backend->events.new_input, &seat->new_input);
@@ -1950,6 +2147,10 @@ seat_focus_layer(struct ox_seat *seat, struct wlr_layer_surface_v1 *layer_surfac
 	} else {
 		wlr_seat_keyboard_notify_enter(seat->seat, layer_surface->surface, NULL, 0, NULL);
 	}
+
+	/* A layer surface (bar, launcher, lock screen) takes keyboard focus:
+	 * release any game pointer lock while it is up. */
+	seat_constrain(seat, NULL);
 }
 
 void
@@ -1967,6 +2168,13 @@ seat_restore_view_focus(struct ox_seat *seat)
 					       keyboard->num_keycodes, &keyboard->modifiers);
 	} else {
 		wlr_seat_keyboard_notify_enter(seat->seat, view->wlr_surface, NULL, 0, NULL);
+	}
+
+	if (seat->server->pointer_constraints != NULL) {
+		struct wlr_pointer_constraint_v1 *constraint =
+			wlr_pointer_constraints_v1_constraint_for_surface(seat->server->pointer_constraints,
+									  view->wlr_surface, seat->seat);
+		seat_constrain(seat, constraint);
 	}
 }
 
@@ -2040,6 +2248,13 @@ seat_set_focus(struct ox_seat *seat, struct ox_view *view)
 					       &keyboard->modifiers);
 	} else {
 		wlr_seat_keyboard_notify_enter(wlr_seat, view->wlr_surface, NULL, 0, NULL);
+	}
+
+	if (server->pointer_constraints != NULL) {
+		struct wlr_pointer_constraint_v1 *constraint =
+			wlr_pointer_constraints_v1_constraint_for_surface(server->pointer_constraints,
+									  view->wlr_surface, wlr_seat);
+		seat_constrain(seat, constraint);
 	}
 
 	process_cursor_motion(seat, -1, 0, 0, 0, 0);

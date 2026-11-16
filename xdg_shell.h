@@ -37,7 +37,12 @@ struct ox_xdg_popup {
 };
 
 void handle_new_xdg_toplevel(struct wl_listener *listener, void *data);
-void handle_new_xdg_popup(struct wl_listener *listener, void *data);
+void
+handle_new_xdg_popup(struct wl_listener *listener, void *data);
+
+/* App-id окна (NULL, если не xdg): «всегда-плавающие» классы по нему
+ * флоатят, не занимая кадр ленты. */
+const char *ox_view_app_id(struct ox_view *view);
 
 void handle_xdg_toplevel_decoration(struct wl_listener *listener, void *data);
 

@@ -267,6 +267,11 @@ view_map(struct ox_view *view, struct wlr_surface *surface)
 
 	wl_list_insert(&server->views, &view->link);
 
+	if (server->restore_focus == view) {
+		server->restore_focus = NULL;
+		sitoa_focus(server, view);
+	}
+
 	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(server->foreign_toplevel_manager);
 	if (!view->foreign_toplevel_handle) {
 		goto fail;
@@ -327,6 +332,8 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->slot_mods = 0;
 	view->slot_auto = false;
 	view->overview_scale = 1.0;
+	view->anim_cur_scale = 1.0;
+	view->animating = false;
 	view->floating = false;
 	view->fullscreen = false;
 	view->tile_weight = 1.0;

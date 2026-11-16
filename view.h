@@ -41,6 +41,9 @@ struct ox_view {
 	/* Freely placed by the user (mouse move/resize): the view keeps its
 	 * own box instead of filling the usable area. */
 	bool floating;
+	/* Плавающее окно ждёт натуральный размер клиента (геометрия на
+	 * карте была пустой — не загоняли его в fallback-бокс configure'м). */
+	bool float_adopt;
 	struct wlr_box float_box;
 	/* Relative width of this window inside its tiled frame: 1.0 is the
 	 * default (equal columns), larger values take more space. */
@@ -54,6 +57,17 @@ struct ox_view {
 	/* Drawn rectangle while the Super+W grid is open. */
 	struct wlr_box overview_box;
 	double overview_scale;
+
+	/* Super+W transition state (see the overview animation in sitoa.c). */
+	int anim_from_x, anim_from_y;
+	int anim_to_x, anim_to_y;
+	double anim_from_scale;
+	double anim_to_scale;
+	double anim_cur_scale;
+	double anim_start_ms;
+	double anim_duration_ms;
+	bool animating;
+
 	int conf_w, conf_h;
 	bool conf_max;
 	struct wl_listener surface_commit;

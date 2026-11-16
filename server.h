@@ -3,13 +3,31 @@
 
 #include "config.h"
 
+#include <ctype.h>
 #include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/config.h>
+#include <wlr/util/box.h>
 #include <wlr/types/wlr_drm_lease_v1.h>
+
+/* One window of the saved session (see sitoa.c): consumed by app-id as
+ * clients respawn into the fresh compositor after a self-exec reload. */
+struct ox_restore_entry {
+	char app_id[96];
+	int rank;              /* order of tiled frames in the strip */
+	bool floating;
+	bool fullscreen;
+	bool focused;
+	int slot;              /* bound combo keycode, 0 = none */
+	uint32_t slot_mods;
+	struct wlr_box box;    /* float box */
+	bool used;
+};
+
 #include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/util/box.h>
@@ -30,6 +48,18 @@ struct ox_server {
 	struct wl_display *wl_display;
 	struct wl_list views; // ox_view::link
 
+	/* Live reload (see sitoa.c): the saved session consumed as clients
+	 * respawn into a fresh compositor after self-exec. */
+	struct ox_restore_entry *restore;
+	int restore_n;
+	int restore_cap;
+	time_t restore_at;     /* когда загрузили: «виновнику» больше N с ждать рано */
+
+	/* Отложенный фокус ресторнутого окна: применяется в view_map
+	 * ПОСЛЕ wl_list_insert (иначе wl_list_remove по не-вставленному
+	 * view = segfault в libwayland-server). */
+	struct ox_view *restore_focus;
+
 	/* Layer shell (see layer.c). */
 	struct wlr_layer_shell_v1 *layer_shell;
 	struct wl_list layers; // ox_layer_surface::link
@@ -41,18 +71,29 @@ struct ox_server {
 
 	/* Sitoa window model (see sitoa.c): the cassette strip. */
 	struct wlr_scene_tree *window_tree;
+	/* Freely placed (floating) windows live here: the tree sits above
+	 * window_tree, so floats always render over tiled/strip windows. */
+	struct wlr_scene_tree *float_tree;
 	struct wlr_scene_tree *fullscreen_tree;
 	struct ox_view *focused;
 	struct wl_list strip; // ox_view::strip_link, creation order
 	/* Current horizontal scroll of the strip in layout pixels. */
 	double strip_offset;
-	struct wl_event_source *strip_timer;
+	bool strip_animating;
+	double strip_last_ms; /* время прошлого шага для dt-затухания */
+	/* Super+W open/close/hover transition (see sitoa.c). */
+	bool overview_animating;
+	bool overview_anim_initial;
 	/* Super+Alt+Z armed "assign a combo" mode. */
 	bool assign_armed;
 	struct ox_view *assign_view;
 	struct wl_event_source *assign_timer;
 	bool overview;
 	struct ox_view *overview_sel;
+	/* Общий 60 Гц таймер анимаций сетки и перелётов (overview_anim_tick). */
+	struct wl_event_source *overview_timer;
+	/* 60 Гц тик слайда стрипа (strip_tick), пока strip_animating. */
+	struct wl_event_source *strip_timer;
 	/* Thumbnail selected in the overview: hover only picks, activation
 	 * happens on click (see process_cursor_motion). */
 	struct ox_view *overview_hover_target;
@@ -120,6 +161,8 @@ struct ox_server {
 #endif
 
 	struct wlr_relative_pointer_manager_v1 *relative_pointer_manager;
+	struct wlr_pointer_constraints_v1 *pointer_constraints;
+	struct wl_listener new_pointer_constraint;
 
 	struct wlr_foreign_toplevel_manager_v1 *foreign_toplevel_manager;
 

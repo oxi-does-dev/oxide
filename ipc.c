@@ -566,6 +566,10 @@ handle_command(struct ipc_client *client, char *line)
 			/* The shell rotates ~/Pictures/wallpapers on this signal. */
 			ox_signal("wallpaper");
 			ok = true;
+		} else if (strcmp(action, "reload") == 0) {
+			/* Live reload: сохранить сессию и exec себя заново. */
+			sitoa_reload(server);
+			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);
 			ok = true;

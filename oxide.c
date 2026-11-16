@@ -9,7 +9,6 @@
 #define _POSIX_C_SOURCE 200112L
 
 #include "config.h"
-
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -18,6 +17,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -37,8 +39,11 @@
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_output_management_v1.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
+#include <wlr/types/wlr_data_control_v1.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
@@ -77,6 +82,12 @@ server_terminate(struct ox_server *server)
 	// Workaround for https://gitlab.freedesktop.org/wayland/wayland/-/merge_requests/421
 	if (server->terminated) {
 		return;
+	}
+
+	/* Персистентный выход: пишем session.tsv до смерти дисплея, чтобы
+	 * следующий рестарт вернул окна. На живой инстанс не влияет. */
+	if (wl_list_length(&server->views) > 0) {
+		sitoa_session_save(server);
 	}
 
 	wl_display_terminate(server->wl_display);
@@ -452,6 +463,37 @@ main(int argc, char *argv[])
 	 * just drops that client. */
 	signal(SIGPIPE, SIG_IGN);
 
+	/* Live reload: previous instance left stale wayland-N socket files
+	 * behind (bind'd but nobody listens — the process exec'd away).
+	 * Free them before wl_display_add_socket_auto tries wayland-0. */
+	if (getenv("OXIDE_RESTORE") != NULL) {
+		const char *runtime = getenv("XDG_RUNTIME_DIR");
+		if (runtime != NULL) {
+			char path[512];
+			struct sockaddr_un addr = {.sun_family = AF_UNIX};
+			for (int n = 0; n <= 32; n++) {
+				snprintf(path, sizeof(path), "%s/wayland-%d", runtime, n);
+				struct stat st;
+				if (stat(path, &st) != 0) {
+					continue;
+				}
+				snprintf(addr.sun_path, sizeof(addr.sun_path), "%.*s",
+					 (int) sizeof(addr.sun_path) - 1, path);
+				int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+				if (fd < 0) {
+					break;
+				}
+				int rc = connect(fd, (struct sockaddr *) &addr, sizeof(addr));
+				close(fd);
+				if (rc == 0) {
+					continue; /* за файлом живой композитор */
+				}
+				unlink(path);
+				wlr_log(WLR_INFO, "oxide: removed stale socket %s", path);
+			}
+		}
+	}
+
 	/* Wayland requires XDG_RUNTIME_DIR to be set. */
 	if (!getenv("XDG_RUNTIME_DIR")) {
 		wlr_log(WLR_ERROR, "XDG_RUNTIME_DIR is not set in the environment");
@@ -576,6 +618,23 @@ main(int argc, char *argv[])
 
 	if (!wlr_primary_selection_v1_device_manager_create(server.wl_display)) {
 		wlr_log(WLR_ERROR, "Unable to create primary selection device manager");
+		ret = 1;
+		goto end;
+	}
+
+	/* zwlr_data_control: Морская windовский путь обмена буфером обмена
+	 * с обычными утилитами (wl-copy/wl-paste --watch/cliphist). Без него
+	 * клипборд-демон fallиться в restart-loop. */
+	if (!wlr_data_control_manager_v1_create(server.wl_display)) {
+		wlr_log(WLR_ERROR, "Unable to create the data control manager");
+		ret = 1;
+		goto end;
+	}
+
+	/* ext-session-lock: rice-лок Super+L у шелла. Без этого менеджера
+	 * WlSessionLock в rocksy падает «compositor does not support». */
+	if (!wlr_session_lock_manager_v1_create(server.wl_display)) {
+		wlr_log(WLR_ERROR, "Unable to create the session lock manager");
 		ret = 1;
 		goto end;
 	}
@@ -748,6 +807,15 @@ main(int argc, char *argv[])
 		goto end;
 	}
 
+	server.pointer_constraints = wlr_pointer_constraints_v1_create(server.wl_display);
+	if (!server.pointer_constraints) {
+		wlr_log(WLR_ERROR, "Unable to create the pointer constraints manager");
+		ret = 1;
+		goto end;
+	}
+	server.new_pointer_constraint.notify = handle_new_pointer_constraint;
+	wl_signal_add(&server.pointer_constraints->events.new_constraint, &server.new_pointer_constraint);
+
 	server.foreign_toplevel_manager = wlr_foreign_toplevel_manager_v1_create(server.wl_display);
 	if (!server.foreign_toplevel_manager) {
 		wlr_log(WLR_ERROR, "Unable to create the foreign toplevel manager");
@@ -815,6 +883,13 @@ main(int argc, char *argv[])
 
 	run_autostart();
 
+	/* Live reload: перечитать сессию предшественника и заново расспавнить
+	 * окна (автостарт шёл выше — системные демоны, не рабочие окна). */
+	if (getenv("OXIDE_RESTORE") != NULL) {
+		sitoa_restore_load(&server);
+		sitoa_restore_spawn_all(&server);
+	}
+
 #if OXIDE_HAS_XWAYLAND
 	if (xwayland) {
 		wlr_xwayland_set_seat(xwayland, server.seat->seat);
@@ -843,6 +918,9 @@ main(int argc, char *argv[])
 		wl_list_remove(&server.drm_lease_request.link);
 	}
 #endif
+	if (server.pointer_constraints != NULL) {
+		wl_list_remove(&server.new_pointer_constraint.link);
+	}
 	wl_list_remove(&server.new_virtual_pointer.link);
 	wl_list_remove(&server.new_virtual_keyboard.link);
 	wl_list_remove(&server.output_manager_apply.link);
