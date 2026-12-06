@@ -18,7 +18,6 @@
 
 #include "ipc.h"
 #include "layer.h"
-#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"

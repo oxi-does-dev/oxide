@@ -46,10 +46,10 @@
 
 #include "ipc.h"
 #include "layer.h"
-#include "sitoa.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
+#include "tile.h"
 #include "util.h"
 #include "view.h"
 #if OXIDE_HAS_XWAYLAND
@@ -543,51 +543,39 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
 	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
 
-	/* Assigned window combos (Super+Alt+Z → combo) shadow the built-in
-	 * bindings: Super+3 switches to the window bound to it. */
-	if (sitoa_slot_press(server, keycode, modifiers)) {
-		return true;
-	}
-
-	/* Super+Alt+Z arms the assignment mode (the next Super-combo binds
-	 * the focused window); Super+Alt+Space toggles floating. */
+	/* Super+Alt+Space detaches the focused window into floating mode;
+	 * Super+Alt+R saves the session and execs a fresh compositor. */
 	if (alt) {
-		if (keycode == KEY_Z && !shift && !ctrl) {
-			sitoa_arm_assignment(server);
-			return true;
-		}
-		/* Super+Alt+<combo> moves the focused window into the frame
-		 * of the window bound to Super+<combo>. */
-		if (sitoa_move_to_slot(server, keycode, modifiers)) {
-			return true;
-		}
 		if (keycode == KEY_SPACE) {
-			sitoa_toggle_floating(server);
+			tile_toggle_floating(server);
 			return true;
 		}
-		/* Super+Alt+R — live reload: сохранить сессию и перезапустить
-		 * композитор тем же PID, окна вернутся сами. */
 		if (keycode == KEY_R && !shift && !ctrl) {
-			sitoa_reload(server);
+			tile_reload(server);
 			return true;
 		}
-		/* Super+Alt+Left/Right moves the window into the neighbouring
-		 * frame (two windows share it, tiled); Super+Alt+Down pulls it
-		 * back out into a frame of its own. */
 		if (!shift && !ctrl) {
 			if (keycode == KEY_LEFT) {
-				sitoa_merge(server, -1);
+				tile_move_to_workspace(server, server->workspace - 1);
 				return true;
 			}
 			if (keycode == KEY_RIGHT) {
-				sitoa_merge(server, 1);
-				return true;
-			}
-			if (keycode == KEY_DOWN) {
-				sitoa_unmerge(server);
+				tile_move_to_workspace(server, server->workspace + 1);
 				return true;
 			}
 		}
+	}
+
+	/* Super+1..9 switches workspace, Super+Shift+1..9 moves the focused
+	 * window there.  The evdev codes are contiguous. */
+	if (keycode >= KEY_1 && keycode <= KEY_9) {
+		int workspace = (int) (keycode - KEY_1);
+		if (shift) {
+			tile_move_to_workspace(server, workspace);
+		} else {
+			tile_set_workspace(server, workspace);
+		}
+		return true;
 	}
 
 	switch (keycode) {
@@ -606,7 +594,7 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		if (shift) {
 			server_terminate(server);
 		} else {
-			sitoa_close_current(server);
+			tile_close_current(server);
 		}
 		return true;
 	case KEY_W:
@@ -614,7 +602,7 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			/* Rotate the shell wallpaper. */
 			ox_signal("wallpaper");
 		} else {
-			sitoa_overview_toggle(server);
+			tile_zoom_master(server);
 		}
 		return true;
 	case KEY_D:
@@ -635,25 +623,23 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		}
 		return false;
 	case KEY_F:
-		sitoa_toggle_fullscreen(server);
+		tile_toggle_fullscreen(server);
+		return true;
+	case KEY_M:
+	case KEY_X:
+		/* Driftwm's "fit-window": in the tiling model that means the
+		 * window becomes the master of its workspace. */
+		tile_zoom_master(server);
 		return true;
 	case KEY_C:
 		if (shift) {
 			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
-		} else if (server->overview) {
-			/* In the grid, Super+C commits the selection. */
-			sitoa_overview_close(server, true);
 		} else {
-			sitoa_maximize(server);
+			tile_tile_current(server);
 		}
 		return true;
 	case KEY_S:
 		if (shift) {
-			/* Сетку (Super+W) — долой: slurp читает экран как есть,
-			 * миниатюры попадут в скрин с украденными координатами. */
-			if (server->overview) {
-				sitoa_overview_close(server, false);
-			}
 			ox_spawn_home(".local/bin/driftshell-shot", NULL);
 			return true;
 		}
@@ -661,9 +647,6 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_R:
 		if (shift) {
-			if (server->overview) {
-				sitoa_overview_close(server, false);
-			}
 			ox_spawn_home(".local/bin/driftshell-record", NULL);
 			return true;
 		}
@@ -678,7 +661,17 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 			return true;
 		}
 		return false;
+	case KEY_H:
+		if (ctrl) {
+			tile_resize_master(server, -0.05);
+			return true;
+		}
+		return false;
 	case KEY_L:
+		if (ctrl) {
+			tile_resize_master(server, 0.05);
+			return true;
+		}
 		/* Rice-lock: integrated shell draws the lock surface
 		 * (ext_session_lock_v1 + PAM).  If the shell is down, fall back
 		 * to swaylock. */
@@ -690,11 +683,33 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		return true;
 	case KEY_LEFT:
 	case KEY_K:
-		sitoa_cycle(server, -1);
+		if (shift) {
+			tile_swap(server, -1);
+		} else {
+			tile_cycle(server, -1);
+		}
 		return true;
 	case KEY_RIGHT:
 	case KEY_J:
-		sitoa_cycle(server, shift ? -1 : 1);
+		if (shift) {
+			tile_swap(server, 1);
+		} else {
+			tile_cycle(server, 1);
+		}
+		return true;
+	case KEY_UP:
+		if (shift) {
+			tile_swap(server, -1);
+		} else {
+			tile_cycle(server, -1);
+		}
+		return true;
+	case KEY_DOWN:
+		if (shift) {
+			tile_swap(server, 1);
+		} else {
+			tile_cycle(server, 1);
+		}
 		return true;
 	default:
 		return false;
@@ -705,41 +720,6 @@ static bool
 handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t *syms, int nsyms,
 		  uint32_t modifiers)
 {
-	/* The overview grid is modal for navigation: arrows/hjkl move the
-	 * selection, Enter switches to it, Escape closes the grid. */
-	if (server->overview && (modifiers & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL)) == 0) {
-		switch (keycode) {
-		case KEY_ESC:
-			sitoa_overview_close(server, false);
-			return true;
-		case KEY_ENTER:
-		case KEY_KPENTER:
-			sitoa_overview_close(server, true);
-			return true;
-		case KEY_LEFT:
-		case KEY_H:
-			sitoa_overview_move(server, -1, 0);
-			return true;
-		case KEY_RIGHT:
-		case KEY_L:
-			sitoa_overview_move(server, 1, 0);
-			return true;
-		case KEY_UP:
-		case KEY_K:
-			sitoa_overview_move(server, 0, -1);
-			return true;
-		case KEY_DOWN:
-		case KEY_J:
-			sitoa_overview_move(server, 0, 1);
-			return true;
-		case KEY_TAB:
-			sitoa_overview_move(server, 1, 0);
-			return true;
-		default:
-			break;
-		}
-	}
-
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
 		return handle_logo_keybinding(server, keycode, modifiers);
 	}
@@ -805,12 +785,7 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 			seat->logo_held = false;
 			seat->logo_tap = false;
 			if (tap) {
-				if (seat->server->assign_armed) {
-					/* A bare Super tap cancels waiting. */
-					sitoa_disarm_assignment(seat->server, "assign-off");
-				} else {
-					ox_signal("launcher");
-				}
+				ox_signal("launcher");
 			}
 		}
 	} else if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -818,12 +793,7 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 	}
 
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		/* Assignment mode swallows the next Super-combo. */
-		if (sitoa_assign_key(seat->server, event->keycode, modifiers)) {
-			handled = true;
-		} else {
-			handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
-		}
+		handled = handle_keybinding(seat->server, event->keycode, syms, nsyms, modifiers);
 	}
 
 	if (!handled) {
@@ -1167,23 +1137,6 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	 * (or a horizontal two-finger swipe on the touchpad) cycles windows. */
 	double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
 
-	if (server->overview) {
-		server->axis_accum += event->delta;
-		while (server->axis_accum >= threshold) {
-			server->axis_accum -= threshold;
-			sitoa_overview_move(server, 0, 1);
-		}
-		while (server->axis_accum <= -threshold) {
-			server->axis_accum += threshold;
-			sitoa_overview_move(server, 0, -1);
-		}
-		if (fabs(server->axis_accum) > 4.0 * threshold) {
-			server->axis_accum = 0.0;
-		}
-		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-		return;
-	}
-
 	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
 	/* Без Super НЕ крутим: горизонтальный свайп двумя пальцами
 	 * срабатывал от случайных касаний у края тачпада — окна
@@ -1193,11 +1146,11 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 		server->axis_accum += event->delta;
 		while (server->axis_accum >= threshold) {
 			server->axis_accum -= threshold;
-			sitoa_cycle(server, 1);
+			tile_cycle(server, 1);
 		}
 		while (server->axis_accum <= -threshold) {
 			server->axis_accum += threshold;
-			sitoa_cycle(server, -1);
+			tile_cycle(server, -1);
 		}
 		if (fabs(server->axis_accum) > 4.0 * threshold) {
 			server->axis_accum = 0.0;
@@ -1211,117 +1164,7 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
 
-/* ── Tiled-frame resize/move helpers ─────────────────────────────────── */
-
-static void
-tile_view_rect(struct ox_server *server, struct ox_view *view, struct wlr_box *out)
-{
-	struct wlr_box usable, full;
-	sitoa_geometry(server, &usable, &full);
-	struct wlr_box cell = frame_cell(server, view, &usable);
-	int i = frame_index(server, view);
-	int x = (i >= 0) ? frame_scene_x(server, i, &usable) : usable.x;
-	x += cell.x - usable.x;
-	out->x = x;
-	out->y = usable.y;
-	out->width = cell.width;
-	out->height = usable.height;
-}
-
-/* Is the pointer over the vertical divider between two tiled windows in
- * the same frame?  Returns the left and right neighbours. */
-static bool
-tile_resize_pair(struct ox_server *server, double x, struct ox_view **left, struct ox_view **right)
-{
-	*left = NULL;
-	*right = NULL;
-	struct ox_view *view;
-	wl_list_for_each (view, &server->strip, strip_link) {
-		if (!view_visible(view) || view->floating || view->fullscreen) {
-			continue;
-		}
-		struct wlr_box box;
-		tile_view_rect(server, view, &box);
-		if (x < box.x + box.width - 6 || x > box.x + box.width + 6) {
-			continue;
-		}
-		struct ox_view *next = NULL;
-		struct ox_view *v;
-		bool found = false;
-		wl_list_for_each (v, &server->strip, strip_link) {
-			if (v == view) {
-				found = true;
-				continue;
-			}
-			if (!found) {
-				continue;
-			}
-			if (!view_visible(v) || v->floating || v->fullscreen) {
-				continue;
-			}
-			if (v->frame_id != view->frame_id) {
-				break;
-			}
-			next = v;
-			break;
-		}
-		if (next != NULL) {
-			struct wlr_box lb, rb;
-			tile_view_rect(server, view, &lb);
-			tile_view_rect(server, next, &rb);
-			wlr_log(WLR_INFO, "tile_resize_pair: FOUND left=%d (rightedge=%d) right=%d (leftedge=%d)",
-				view->id, lb.x + lb.width, next->id, rb.x);
-			*left = view;
-			*right = next;
-			return true;
-		}
-	}
-	return false;
-}
-
-static void
-seat_begin_tile_resize(struct ox_seat *seat, struct ox_view *left, struct ox_view *right)
-{
-	struct ox_server *server = seat->server;
-	struct wlr_box lbox, rbox;
-	tile_view_rect(server, left, &lbox);
-	tile_view_rect(server, right, &rbox);
-
-	seat->grab_mode = OX_GRAB_TILE_RESIZE;
-	seat->grab_view = left;
-	seat->grab_button = BTN_LEFT;
-	seat->grab_x = seat->cursor->x;
-	seat->grab_y = seat->cursor->y;
-	seat->grab_tile_left = left;
-	seat->grab_tile_right = right;
-	seat->grab_tile_left_edge = lbox.x;
-	seat->grab_tile_combined = (rbox.x + rbox.width) - lbox.x;
-	double S = left->tile_weight + right->tile_weight;
-	if (S <= 0.0) {
-		S = 2.0;
-	}
-	seat->grab_tile_weight_sum = S;
-	seat->grab_edges = 0;
-	if (left != server->focused) {
-		seat_set_focus(seat, left);
-	}
-}
-
-static void
-seat_begin_tile_move(struct ox_seat *seat, struct ox_view *view)
-{
-	seat->grab_mode = OX_GRAB_TILE_MOVE;
-	seat->grab_view = view;
-	seat->grab_button = BTN_LEFT;
-	seat->grab_x = seat->cursor->x;
-	seat->grab_y = seat->cursor->y;
-	seat->grab_tile_moved = view;
-	seat->grab_tile_last_target = NULL;
-	seat->grab_edges = 0;
-	if (view != seat->server->focused) {
-		seat_set_focus(seat, view);
-	}
-}
+/* ── Interactive move/resize and the master divider ─────────────────── */
 
 #define OX_GRAB_MIN_W 160
 #define OX_GRAB_MIN_H 100
@@ -1334,8 +1177,9 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 		return;
 	}
 
-	/* Only floating windows can be moved or resized: a window in its strip
-	 * frame is pinned to the frame and never overlaps its neighbours. */
+	/* Only floating windows can be moved or resized: a tiled window is
+	 * pinned to its master/stack slot.  The divider is dragged with a
+	 * bare left click instead. */
 	if (!view->floating) {
 		return;
 	}
@@ -1372,70 +1216,34 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 				   (top ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
 	}
 
-	sitoa_float_begin(view, box);
+	tile_float_begin(view, box);
+}
+
+static void
+seat_begin_divider(struct ox_seat *seat)
+{
+	seat->grab_mode = OX_GRAB_DIVIDER;
+	seat->grab_view = NULL;
+	seat->grab_button = BTN_LEFT;
+	seat->grab_x = seat->cursor->x;
+	seat->grab_y = seat->cursor->y;
+	seat->grab_edges = 0;
 }
 
 static void
 seat_update_grab(struct ox_seat *seat)
 {
+	struct ox_server *server = seat->server;
+
+	if (seat->grab_mode == OX_GRAB_DIVIDER) {
+		tile_divider_set(server, seat->cursor->x);
+		return;
+	}
+
 	struct ox_view *view = seat->grab_view;
 	if (view == NULL || view->scene_tree == NULL) {
 		seat->grab_mode = OX_GRAB_NONE;
 		seat->grab_view = NULL;
-		return;
-	}
-
-	if (seat->grab_mode == OX_GRAB_TILE_RESIZE) {
-		struct ox_server *server = seat->server;
-		struct ox_view *l = seat->grab_tile_left;
-		struct ox_view *r = seat->grab_tile_right;
-		if (l == NULL || r == NULL) {
-			return;
-		}
-		double left_edge = seat->grab_tile_left_edge;
-		double combined = seat->grab_tile_combined;
-		double min_px = 80.0;
-		double border = seat->cursor->x;
-		if (border < left_edge + min_px) {
-			border = left_edge + min_px;
-		}
-		if (border > left_edge + combined - min_px) {
-			border = left_edge + combined - min_px;
-		}
-		double new_left = border - left_edge;
-		if (combined <= 0.0) {
-			return;
-		}
-		double f = new_left / combined;
-		double S = seat->grab_tile_weight_sum;
-		l->tile_weight = S * f;
-		r->tile_weight = S * (1.0 - f);
-		if (l->tile_weight < 0.1) {
-			l->tile_weight = 0.1;
-		}
-		if (r->tile_weight < 0.1) {
-			r->tile_weight = 0.1;
-		}
-		sitoa_arrange(server);
-		return;
-	}
-
-	if (seat->grab_mode == OX_GRAB_TILE_MOVE) {
-		struct ox_server *server = seat->server;
-		struct ox_view *moved = seat->grab_tile_moved;
-		if (moved == NULL) {
-			return;
-		}
-		double sx, sy;
-		struct wlr_surface *surface = NULL;
-		struct ox_view *hit = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
-		if (hit != NULL && view_visible(hit) && hit != moved && hit->frame_id == moved->frame_id &&
-		    hit != seat->grab_tile_last_target) {
-			wl_list_remove(&moved->strip_link);
-			wl_list_insert(&hit->strip_link, &moved->strip_link);
-			seat->grab_tile_last_target = hit;
-			sitoa_arrange(server);
-		}
 		return;
 	}
 
@@ -1479,7 +1287,7 @@ seat_update_grab(struct ox_seat *seat)
 	    box.height == view->float_box.height) {
 		return;
 	}
-	sitoa_float_update(view, box);
+	tile_float_update(view, box);
 }
 
 static void
@@ -1491,17 +1299,16 @@ seat_end_grab(struct ox_seat *seat)
 	seat->grab_view = NULL;
 	seat->grab_button = 0;
 	seat->grab_edges = 0;
-	seat->grab_tile_left = NULL;
-	seat->grab_tile_right = NULL;
-	seat->grab_tile_moved = NULL;
-	seat->grab_tile_last_target = NULL;
+	if (mode == OX_GRAB_DIVIDER) {
+		tile_divider_set(seat->server, seat->cursor->x);
+		tile_arrange(seat->server);
+		return;
+	}
 	if (view != NULL && view->on_stage) {
 		if (mode == OX_GRAB_MOVE || mode == OX_GRAB_RESIZE) {
-			sitoa_float_end(view);
-		} else if (mode == OX_GRAB_TILE_RESIZE) {
-			sitoa_arrange(seat->server);
+			tile_float_end(view);
 		} else {
-			sitoa_arrange(seat->server);
+			tile_arrange(seat->server);
 		}
 	}
 }
@@ -1517,10 +1324,6 @@ seat_cancel_grab(struct ox_seat *seat, struct ox_view *view)
 	seat->grab_view = NULL;
 	seat->grab_button = 0;
 	seat->grab_edges = 0;
-	seat->grab_tile_left = NULL;
-	seat->grab_tile_right = NULL;
-	seat->grab_tile_moved = NULL;
-	seat->grab_tile_last_target = NULL;
 }
 
 static void
@@ -1532,48 +1335,18 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		seat->logo_tap = false;
-		/* A click is an explicit leave-the-mode gesture. */
-		sitoa_disarm_assignment(server, "assign-off");
-	}
-
-	/* The grid is modal: a click picks a thumbnail, nothing is forwarded
-	 * to the clients.  The release is swallowed as well. */
-	if (server->overview) {
-		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-			sitoa_overview_click(server, seat->cursor->x, seat->cursor->y);
-			seat->swallow_button = true;
-		}
-		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-		return;
 	}
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-		/* Tile resize: drag the divider between two tiled windows in the
-		 * same frame (no modifier needed). */
-		if (event->button == BTN_LEFT && seat->grab_mode == OX_GRAB_NONE) {
-			struct ox_view *tl = NULL, *tr = NULL;
-			if (tile_resize_pair(server, seat->cursor->x, &tl, &tr)) {
-				seat_begin_tile_resize(seat, tl, tr);
-				seat->swallow_button = true;
-				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-				return;
-			}
+		/* The master divider can be dragged with a bare left click. */
+		if (event->button == BTN_LEFT && seat->grab_mode == OX_GRAB_NONE &&
+		    tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
+			seat_begin_divider(seat);
+			seat->swallow_button = true;
+			wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+			return;
 		}
-		/* Tile move: Super+left on a tiled window reorders it within
-		 * its frame. */
-		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && event->button == BTN_LEFT &&
-		    seat->grab_mode == OX_GRAB_NONE) {
-			double sx, sy;
-			struct wlr_surface *surface = NULL;
-			struct ox_view *view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
-			if (view != NULL && view_is_managed(view) && !view->floating && !view->fullscreen) {
-				seat_begin_tile_move(seat, view);
-				seat->swallow_button = true;
-				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-				return;
-			}
-		}
-		/* Super+left drags a view around, Super+right resizes it. */
+		/* Super+left drags a floating view around, Super+right resizes it. */
 		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && seat->grab_mode == OX_GRAB_NONE &&
 		    (event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
 			double sx, sy;
@@ -1813,26 +1586,6 @@ static void
 process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
-	/* The grid does not forward pointer motion to the clients: the pointer
-	 * in the overview is a pick cursor — windows activate on click, not
-	 * on hover/hover-dwell, so simple cursor movement can never close the
-	 * grid. */
-	if (seat->server->overview) {
-		struct ox_server *server = seat->server;
-		wlr_seat_pointer_clear_focus(seat->seat);
-
-		if (!server->assign_armed) {
-			double sx, sy;
-			struct wlr_surface *surface = NULL;
-			struct ox_view *hit = desktop_view_at(server, seat->cursor->x,
-							     seat->cursor->y, &surface, &sx, &sy);
-			sitoa_overview_hover(server, hit);
-		}
-
-		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-		return;
-	}
-
 	if (seat->grab_mode != OX_GRAB_NONE) {
 		seat_update_grab(seat);
 		wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
@@ -1871,13 +1624,9 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
 
-			/* Resize affordance on the divider between two tiled
-			 * windows in the same frame. */
-			if (!server->overview) {
-				struct ox_view *tl = NULL, *tr = NULL;
-				if (tile_resize_pair(server, seat->cursor->x, &tl, &tr)) {
-					wlr_cursor_set_xcursor(seat->cursor, server->xcursor_manager, "ew-resize");
-				}
+			/* Resize affordance on the master divider. */
+			if (tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
+				wlr_cursor_set_xcursor(seat->cursor, server->xcursor_manager, "ew-resize");
 			}
 		}
 	}
@@ -2232,7 +1981,7 @@ seat_set_focus(struct ox_seat *seat, struct ox_view *view)
 		view_activate(prev_view, false);
 	}
 
-	sitoa_focus(server, view);
+	tile_focus(server, view);
 
 	view_activate(view, true);
 	char *title = view_get_title(view);

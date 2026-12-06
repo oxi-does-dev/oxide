@@ -17,7 +17,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 
-#include "sitoa.h"
+#include "tile.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -119,10 +119,10 @@ view_resize(struct ox_view *view, int width, int height)
 	}
 }
 
-/* Configure the view to a rectangle.  Sitoa sizes every managed window to
- * the usable area (or its floating/fullscreen box); the overview grid only
- * scales the scene, it does not reconfigure clients.  Repeated identical
- * configures are suppressed, so this is cheap to call from the layout code. */
+/* Configure the view to a rectangle.  The tiler sizes every managed window
+ * to its master/stack slot (or its floating/fullscreen box).  Repeated
+ * identical configures are suppressed, so this is cheap to call from the
+ * layout code. */
 void
 view_set_core(struct ox_view *view, int x, int y, int width, int height, bool maximized)
 {
@@ -162,26 +162,26 @@ view_set_fullscreen(struct ox_view *view, bool fullscreen)
 	if (view->foreign_toplevel_handle != NULL) {
 		wlr_foreign_toplevel_handle_v1_set_fullscreen(view->foreign_toplevel_handle, fullscreen);
 	}
-	sitoa_arrange(view->server);
+	tile_arrange(view->server);
 }
 
 void
 view_position(struct ox_view *view)
 {
-	sitoa_place_view(view);
+	tile_place_view(view);
 }
 
 void
 view_position_all(struct ox_server *server)
 {
-	sitoa_arrange(server);
+	tile_arrange(server);
 }
 
 static void
 handle_view_surface_commit(struct wl_listener *listener, void *data)
 {
 	struct ox_view *view = wl_container_of(listener, view, surface_commit);
-	sitoa_view_commit(view);
+	tile_view_commit(view);
 }
 
 void
@@ -207,16 +207,18 @@ view_unmap(struct ox_view *view)
 	if (view->scene_tree != NULL) {
 		wlr_scene_node_destroy(&view->scene_tree->node);
 		view->scene_tree = NULL;
+		view->surface_tree = NULL;
+		view->border = NULL;
 	}
 
 	view->on_stage = false;
-	sitoa_view_unmapped(view);
+	tile_view_unmapped(view);
 
 	if (server->focused == view) {
 		server->focused = NULL;
 	}
 
-	sitoa_arrange(server);
+	tile_arrange(server);
 }
 
 void
@@ -242,11 +244,28 @@ view_map(struct ox_view *view, struct wlr_surface *surface)
 	struct ox_server *server = view->server;
 	struct wlr_scene_tree *parent = server->window_tree != NULL ? server->window_tree : &server->scene->tree;
 
-	view->scene_tree = wlr_scene_subsurface_tree_create(parent, surface);
-	if (!view->scene_tree) {
+	/* Container node: the border is drawn below the surface tree, so a
+	 * window moves and resizes as one piece. */
+	struct wlr_scene_tree *container = wlr_scene_tree_create(parent);
+	if (!container) {
 		goto fail;
 	}
-	view->scene_tree->node.data = view;
+	view->scene_tree = container;
+	container->node.data = view;
+
+	const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	view->border = wlr_scene_rect_create(container, 1, 1, transparent);
+	if (view->border != NULL) {
+		wlr_scene_node_set_enabled(&view->border->node, false);
+	}
+
+	view->surface_tree = wlr_scene_subsurface_tree_create(container, surface);
+	if (!view->surface_tree) {
+		wlr_scene_node_destroy(&container->node);
+		view->scene_tree = NULL;
+		view->border = NULL;
+		goto fail;
+	}
 
 	view->wlr_surface = surface;
 	surface->data = view;
@@ -262,14 +281,14 @@ view_map(struct ox_view *view, struct wlr_surface *surface)
 	} else
 #endif
 	{
-		sitoa_view_mapped(view);
+		tile_view_mapped(view);
 	}
 
 	wl_list_insert(&server->views, &view->link);
 
 	if (server->restore_focus == view) {
 		server->restore_focus = NULL;
-		sitoa_focus(server, view);
+		tile_focus(server, view);
 	}
 
 	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(server->foreign_toplevel_manager);
@@ -316,7 +335,7 @@ view_destroy(struct ox_view *view)
 		}
 	}
 
-	sitoa_arrange(server);
+	tile_arrange(server);
 }
 
 void
@@ -326,17 +345,15 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->type = type;
 	view->impl = impl;
 	view->id = ++server->next_view_id;
-	wl_list_init(&view->strip_link);
-	view->frame_id = 0;
-	view->slot = 0;
-	view->slot_mods = 0;
-	view->slot_auto = false;
-	view->overview_scale = 1.0;
-	view->anim_cur_scale = 1.0;
-	view->animating = false;
+	wl_list_init(&view->tile_link);
+	view->workspace = server->workspace;
+	view->scene_tree = NULL;
+	view->surface_tree = NULL;
+	view->border = NULL;
 	view->floating = false;
 	view->fullscreen = false;
-	view->tile_weight = 1.0;
+	view->on_stage = false;
+	view->float_adopt = false;
 }
 
 struct ox_view *

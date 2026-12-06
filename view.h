@@ -26,47 +26,27 @@ struct ox_view {
 	struct wl_list link; // server::views
 	uint32_t id;
 	struct wlr_surface *wlr_surface;
+	/* Container node: holds the border rect and the surface subtree, so a
+	 * window can move as one piece.  node.data points at the view. */
 	struct wlr_scene_tree *scene_tree;
+	struct wlr_scene_tree *surface_tree;
+	struct wlr_scene_rect *border;
 
 	/* The view has a position in layout coordinates. */
 	int lx, ly;
 
-	/* Sitoa state (see sitoa.c). */
-	struct wl_list strip_link; // server::strip, creation order
-	/* Windows sharing a frame id are tiled inside one cassette frame;
-	 * every new window starts in a frame of its own. */
-	uint32_t frame_id;
+	/* Master-stack state (see tile.c). */
+	struct wl_list tile_link; // server::tiles, master first
+	int workspace;            /* 0-based, one per Super+1..9 */
 	bool on_stage;
 	bool fullscreen;
 	/* Freely placed by the user (mouse move/resize): the view keeps its
-	 * own box instead of filling the usable area. */
+	 * own box instead of taking a slot in the master/stack layout. */
 	bool floating;
 	/* Плавающее окно ждёт натуральный размер клиента (геометрия на
 	 * карте была пустой — не загоняли его в fallback-бокс configure'м). */
 	bool float_adopt;
 	struct wlr_box float_box;
-	/* Relative width of this window inside its tiled frame: 1.0 is the
-	 * default (equal columns), larger values take more space. */
-	double tile_weight;
-	/* Assigned combo: evdev keycode + modifiers, 0 = unbound. */
-	int slot;
-	uint32_t slot_mods;
-	/* The combo was auto-assigned (Super+1..9 frame numbering) and may
-	 * be renumbered when frames appear or disappear. */
-	bool slot_auto;
-	/* Drawn rectangle while the Super+W grid is open. */
-	struct wlr_box overview_box;
-	double overview_scale;
-
-	/* Super+W transition state (see the overview animation in sitoa.c). */
-	int anim_from_x, anim_from_y;
-	int anim_to_x, anim_to_y;
-	double anim_from_scale;
-	double anim_to_scale;
-	double anim_cur_scale;
-	double anim_start_ms;
-	double anim_duration_ms;
-	bool animating;
 
 	int conf_w, conf_h;
 	bool conf_max;

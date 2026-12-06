@@ -35,36 +35,27 @@ struct ox_seat {
 
 	/* Last known modifier state, for axis-driven window cycling. */
 	uint32_t modifiers;
-	/* A press on a thumbnail or in the overview is swallowed, and so is
-	 * its release. */
+	/* A press on the master divider is swallowed, and so is its
+	 * release. */
 	bool swallow_button;
 	/* Bare Super tap opens the launcher (driftwm parity).  Any other key
 	 * or a pointer button cancels the tap. */
 	bool logo_held;
 	bool logo_tap;
 
-	/* Super+drag interactive move/resize of a view. */
+	/* Super+drag interactive move/resize of a floating view, and a bare
+	 * left-drag on the master divider. */
 	enum ox_grab_mode {
 		OX_GRAB_NONE,
 		OX_GRAB_MOVE,
 		OX_GRAB_RESIZE,
-		OX_GRAB_TILE_RESIZE,
-		OX_GRAB_TILE_MOVE,
+		OX_GRAB_DIVIDER,
 	} grab_mode;
 	struct ox_view *grab_view;
 	uint32_t grab_button;
 	double grab_x, grab_y;
 	struct wlr_box grab_box;
 	uint32_t grab_edges;
-	/* Tile-resize state (OX_GRAB_TILE_RESIZE). */
-	struct ox_view *grab_tile_left;
-	struct ox_view *grab_tile_right;
-	double grab_tile_left_edge;
-	double grab_tile_combined;
-	double grab_tile_weight_sum;
-	/* Tile-move state (OX_GRAB_TILE_MOVE). */
-	struct ox_view *grab_tile_moved;
-	struct ox_view *grab_tile_last_target;
 
 	int32_t touch_id;
 	double touch_lx;

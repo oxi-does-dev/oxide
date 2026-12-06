@@ -10,16 +10,17 @@
 #include <wlr/util/box.h>
 #include <wlr/types/wlr_drm_lease_v1.h>
 
-/* One window of the saved session (see sitoa.c): consumed by app-id as
+/* The simple model has a fixed number of workspaces, one per Super+1..9. */
+#define OX_WORKSPACES 9
+
+/* One window of the saved session (see tile.c): consumed by app-id as
  * clients respawn into the fresh compositor after a self-exec reload. */
 struct ox_restore_entry {
 	char app_id[96];
-	int rank;              /* order of tiled frames in the strip */
+	int workspace;         /* 0-based workspace */
 	bool floating;
 	bool fullscreen;
 	bool focused;
-	int slot;              /* bound combo keycode, 0 = none */
-	uint32_t slot_mods;
 	struct wlr_box box;    /* float box */
 	bool used;
 };
@@ -48,7 +49,7 @@ struct ox_server {
 	struct wl_display *wl_display;
 	struct wl_list views; // ox_view::link
 
-	/* Live reload (see sitoa.c): the saved session consumed as clients
+	/* Live reload (see tile.c): the saved session consumed as clients
 	 * respawn into a fresh compositor after self-exec. */
 	struct ox_restore_entry *restore;
 	int restore_n;
@@ -69,38 +70,22 @@ struct ox_server {
 	struct wlr_scene_tree *layer_top_tree;
 	struct wlr_scene_tree *layer_overlay_tree;
 
-	/* Sitoa window model (see sitoa.c): the cassette strip. */
+	/* Master-stack tiler (see tile.c).  Tiled windows live in |tiles| in
+	 * layout order: the first window of a workspace is the master, the
+	 * rest form the stack.  Floating and fullscreen windows stay in
+	 * |views| only. */
 	struct wlr_scene_tree *window_tree;
-	/* Freely placed (floating) windows live here: the tree sits above
-	 * window_tree, so floats always render over tiled/strip windows. */
 	struct wlr_scene_tree *float_tree;
 	struct wlr_scene_tree *fullscreen_tree;
 	struct ox_view *focused;
-	struct wl_list strip; // ox_view::strip_link, creation order
-	/* Current horizontal scroll of the strip in layout pixels. */
-	double strip_offset;
-	bool strip_animating;
-	double strip_last_ms; /* время прошлого шага для dt-затухания */
-	/* Super+W open/close/hover transition (see sitoa.c). */
-	bool overview_animating;
-	bool overview_anim_initial;
-	/* Super+Alt+Z armed "assign a combo" mode. */
-	bool assign_armed;
-	struct ox_view *assign_view;
-	struct wl_event_source *assign_timer;
-	bool overview;
-	struct ox_view *overview_sel;
-	/* Общий 60 Гц таймер анимаций сетки и перелётов (overview_anim_tick). */
-	struct wl_event_source *overview_timer;
-	/* 60 Гц тик слайда стрипа (strip_tick), пока strip_animating. */
-	struct wl_event_source *strip_timer;
-	/* Thumbnail selected in the overview: hover only picks, activation
-	 * happens on click (see process_cursor_motion). */
-	struct ox_view *overview_hover_target;
-	double axis_accum;
+	struct wl_list tiles; // ox_view::tile_link, master first
+	/* Last focused window per workspace, restored on Super+1..9. */
+	struct ox_view *ws_focus[OX_WORKSPACES];
+	int workspace;         /* current workspace, 0-based */
+	double master_ratio;   /* master column width, 0.15 .. 0.85 */
 	struct wlr_box usable_box;
-	/* Next id handed out to a cassette frame (see view::frame_id). */
-	uint32_t next_frame_id;
+	/* Accumulator for Super+scroll window cycling (see seat.c). */
+	double axis_accum;
 
 	/* Integrated shell (see rocksy.c): quickshell as a tracked child,
 	 * respawned on exit with a backoff. */

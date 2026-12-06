@@ -16,7 +16,7 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
-#include "sitoa.h"
+#include "tile.h"
 #include "layer.h"
 #include "server.h"
 #include "view.h"
@@ -314,7 +314,7 @@ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
 							      xdg_shell_view->xdg_toplevel->current.fullscreen);
 		/* Диалог коммитнул контент после пустой карты: принимает
 		 * свой натуральный размер вместо fallback-бокса. */
-		sitoa_float_adopt_natural(&xdg_shell_view->view);
+		tile_float_adopt_natural(&xdg_shell_view->view);
 	}
 
 	if (xdg_shell_view->xdg_toplevel->base->initial_commit) {

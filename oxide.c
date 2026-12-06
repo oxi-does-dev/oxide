@@ -65,7 +65,7 @@
 #include "idle_inhibit_v1.h"
 #include "ipc.h"
 #include "layer.h"
-#include "sitoa.h"
+#include "tile.h"
 #include "output.h"
 #include "rocksy.h"
 #include "seat.h"
@@ -87,7 +87,7 @@ server_terminate(struct ox_server *server)
 	/* Персистентный выход: пишем session.tsv до смерти дисплея, чтобы
 	 * следующий рестарт вернул окна. На живой инстанс не влияет. */
 	if (wl_list_length(&server->views) > 0) {
-		sitoa_session_save(server);
+		tile_session_save(server);
 	}
 
 	wl_display_terminate(server->wl_display);
@@ -435,7 +435,7 @@ run_autostart(void)
 int
 main(int argc, char *argv[])
 {
-	struct ox_server server = {.log_level = WLR_INFO};
+	struct ox_server server = {.log_level = WLR_INFO, .xdg_decoration = true};
 	struct wl_event_source *sigchld_source = NULL;
 	pid_t pid = 0;
 	int ret = 0, app_ret = 0;
@@ -589,8 +589,8 @@ main(int argc, char *argv[])
 
 	server.scene_output_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
 
-	/* The Sitoa window model owns the window scene tree. */
-	sitoa_init(&server);
+	/* The master-stack tiler owns the window scene tree. */
+	tile_init(&server);
 
 	if (!layer_init(&server)) {
 		ret = 1;
@@ -886,8 +886,8 @@ main(int argc, char *argv[])
 	/* Live reload: перечитать сессию предшественника и заново расспавнить
 	 * окна (автостарт шёл выше — системные демоны, не рабочие окна). */
 	if (getenv("OXIDE_RESTORE") != NULL) {
-		sitoa_restore_load(&server);
-		sitoa_restore_spawn_all(&server);
+		tile_restore_load(&server);
+		tile_restore_spawn_all(&server);
 	}
 
 #if OXIDE_HAS_XWAYLAND
@@ -946,7 +946,7 @@ end:
 	}
 	layer_destroy(&server);
 	ipc_destroy(&server);
-	sitoa_destroy(&server);
+	tile_destroy(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here
 	   with a proper wl_display. */

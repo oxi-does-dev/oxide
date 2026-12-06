@@ -26,7 +26,7 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
-#include "sitoa.h"
+#include "tile.h"
 #include "seat.h"
 #include "server.h"
 #include "util.h"
@@ -284,11 +284,7 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 
 	buf_puts(b, "{\"State\":{\"layout_short\":");
 	buf_json_string(b, layout);
-	buf_puts(b, ",\"mode\":\"sitoa\",\"overview\":");
-	buf_puts(b, server->overview ? "true" : "false");
-	buf_puts(b, ",\"assigning\":");
-	buf_puts(b, server->assign_armed ? "true" : "false");
-	buf_puts(b, ",\"windows\":[");
+	buf_puts(b, ",\"mode\":\"tile\",\"overview\":false,\"assigning\":false,\"windows\":[");
 
 	bool first = true;
 	struct ox_view *view;
@@ -315,18 +311,15 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		buf_puts(b, view->floating ? "true" : "false");
 		buf_puts(b, ",\"fullscreen\":");
 		buf_puts(b, view->fullscreen ? "true" : "false");
-		buf_puts(b, ",\"slot\":");
-		char slot[64];
-		sitoa_slot_label(view, slot, sizeof(slot));
-		if (slot[0] != '\0') {
-			buf_json_string(b, slot);
-		} else {
-			buf_puts(b, "null");
-		}
+		buf_puts(b, ",\"slot\":null");
 		buf_puts(b, ",\"frame\":");
-		buf_printf(b, "%d", sitoa_frame_number(view) + 1);
+		buf_printf(b, "%d", tile_workspace_number(view));
 		buf_puts(b, ",\"frame_size\":");
-		buf_printf(b, "%d", sitoa_frame_size(view));
+		buf_printf(b, "%d", tile_workspace_size(view));
+		buf_puts(b, ",\"position\":[");
+		buf_printf(b, "%d,%d]", view->lx, view->ly);
+		buf_puts(b, ",\"size\":[");
+		buf_printf(b, "%d,%d]", view->conf_w, view->conf_h);
 		buf_putc(b, '}');
 
 		free(title);
@@ -515,27 +508,13 @@ handle_command(struct ipc_client *client, char *line)
 			seat_sync_layout(server->seat);
 		} else if (strcmp(action, "cycle") == 0) {
 			const char *dir = argc > 2 ? argv[2] : "next";
-			sitoa_cycle(server, strcmp(dir, "prev") == 0 ? -1 : 1);
+			tile_cycle(server, strcmp(dir, "prev") == 0 ? -1 : 1);
 			ok = true;
 		} else if (strcmp(action, "close-window") == 0) {
 			if (server->focused != NULL) {
-				sitoa_close_current(server);
+				tile_close_current(server);
 				ok = true;
 			}
-		} else if (strcmp(action, "overview") == 0) {
-			const char *mode = argc > 2 ? argv[2] : "toggle";
-			if (strcmp(mode, "on") == 0) {
-				if (!server->overview) {
-					sitoa_overview_toggle(server);
-				}
-			} else if (strcmp(mode, "off") == 0) {
-				if (server->overview) {
-					sitoa_overview_close(server, false);
-				}
-			} else {
-				sitoa_overview_toggle(server);
-			}
-			ok = true;
 		} else if (strcmp(action, "fullscreen") == 0) {
 			const char *mode = argc > 2 ? argv[2] : "toggle";
 			if (strcmp(mode, "on") == 0) {
@@ -547,20 +526,29 @@ handle_command(struct ipc_client *client, char *line)
 					view_set_fullscreen(server->focused, false);
 				}
 			} else {
-				sitoa_toggle_fullscreen(server);
+				tile_toggle_fullscreen(server);
 			}
 			ok = true;
-		} else if (strcmp(action, "maximize") == 0) {
-			sitoa_maximize(server);
+		} else if (strcmp(action, "maximize") == 0 || strcmp(action, "master") == 0) {
+			tile_zoom_master(server);
 			ok = true;
-		} else if (strcmp(action, "merge-left") == 0) {
-			ok = sitoa_merge(server, -1);
-		} else if (strcmp(action, "merge-right") == 0) {
-			ok = sitoa_merge(server, 1);
-		} else if (strcmp(action, "unmerge") == 0) {
-			ok = sitoa_unmerge(server);
+		} else if (strcmp(action, "swap") == 0) {
+			const char *dir = argc > 2 ? argv[2] : "next";
+			tile_swap(server, strcmp(dir, "prev") == 0 ? -1 : 1);
+			ok = true;
 		} else if (strcmp(action, "float-toggle") == 0) {
-			sitoa_toggle_floating(server);
+			tile_toggle_floating(server);
+			ok = true;
+		} else if (strcmp(action, "tile") == 0) {
+			tile_tile_current(server);
+			ok = true;
+		} else if (strcmp(action, "workspace") == 0) {
+			int n = argc > 2 ? atoi(argv[2]) : 1;
+			tile_set_workspace(server, n - 1);
+			ok = true;
+		} else if (strcmp(action, "move-workspace") == 0) {
+			int n = argc > 2 ? atoi(argv[2]) : 1;
+			tile_move_to_workspace(server, n - 1);
 			ok = true;
 		} else if (strcmp(action, "wallpaper") == 0) {
 			/* The shell rotates ~/Pictures/wallpapers on this signal. */
@@ -568,7 +556,7 @@ handle_command(struct ipc_client *client, char *line)
 			ok = true;
 		} else if (strcmp(action, "reload") == 0) {
 			/* Live reload: сохранить сессию и exec себя заново. */
-			sitoa_reload(server);
+			tile_reload(server);
 			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);

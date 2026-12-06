@@ -10,16 +10,14 @@ oxide - a Wayland kiosk compositor
 
 # DESCRIPTION
 
-Oxide is a Wayland compositor built on cage with the *Sitoa* window model
-("to bind" in Finnish): windows live on a horizontal strip, one frame per
-window, like frames on a cassette tape. A frame is the size of the usable
-area, so windows never overlap; switching focus slides the strip to the
-frame. A new window opens as its own new frame at the end of the strip and
-the strip slides to it. Frames can be combined on demand: *Super+Alt+2*
-moves the focused window into the frame bound to *Super+2*, and the windows
-then share that frame in equal columns. Windows can be bound to key combos
-that are assigned on the fly. Focus follows the pointer: hovering a window
-focuses it, no click needed.
+Oxide is a Wayland compositor built on cage with a simple master-stack
+window model. Each of the nine workspaces keeps one master window on the
+left and a single stack column on the right; new windows join the bottom of
+the stack. *Super+1*..*Super+9* switch workspaces, *Super+Shift+1*..*9*
+move the focused window to one. Focus switches on click or with the
+keyboard; windows on other workspaces stay alive but hidden. A live session
+survives a compositor restart: *Super+Alt+R* saves the window model and
+execs a fresh instance.
 
 Layer-shell panels are supported: background and bottom layers render below
 the windows, top and overlay above; exclusive zones shrink the usable area.
@@ -27,44 +25,24 @@ A focused fullscreen window is raised above the top layer.
 
 # WINDOW MODEL
 
-Every managed window owns a frame the size of the usable area; frames follow
-each other horizontally and never overlap, and focus changes slide the strip
-to the focused frame. *Super+F* toggles true fullscreen (covering layer-shell
-panels), *Super+C* centres a floating window — or a pair of neighbouring
-floats as one group, if the two fit the working area together — and
-*Super+Alt+Space* toggles floating, where *Super+Left mouse button* drags the
-window and *Super+Right mouse button* resizes it from the nearest corner;
-floating is the only state in which windows may overlap. A window in its
-frame cannot be moved or resized — it stays pinned to the frame.
+Every workspace is a plain master-stack layout: the first tiled window is
+the master and takes the left column (*60%* of the usable width by default),
+every other window is stacked in a single column on the right. New windows
+join the bottom of the stack. *Super+W* or *Super+M* makes the focused
+window the master, *Super+Shift+J/K* swaps it with the next or previous
+window in the stack, and *Super+Ctrl+H/L* narrows or widens the master
+column. The divider can also be dragged with the left mouse button.
+*OXIDE_MASTER_RATIO* overrides the default ratio.
 
-Frames can be combined, but only on purpose: *Super+Alt+<combo>* (for
-example *Super+Alt+2*) moves the focused window into the frame of the window
-bound to *Super+<combo>*; *Super+Alt+Left/Right* targets the neighbouring
-frame instead, and *Super+Alt+Down* pulls the focused window back out into a
-frame of its own. Windows sharing a frame are tiled side by side in equal
-columns. Floating and fullscreen windows are docked back into the target
-frame by the move.
+*Super+F* toggles true fullscreen (covering layer-shell panels).
+*Super+Alt+Space* toggles floating, the only state in which windows may
+overlap: *Super+Left mouse button* drags the window and *Super+Right mouse
+button* resizes it from the nearest corner. *Super+C* puts a floating or
+fullscreen window back into the layout. A tiled window is pinned to its
+slot and is moved with the keyboard bindings instead.
 
-Focus follows the pointer: moving the cursor onto a window focuses it, so a
-click is only needed to interact with the client. While a combo is being
-assigned the pointer does not change the target window.
-
-Each window is automatically bound to *Super+1*..*Super+9* by its frame
-number; closing a frame renumbers the remaining automatic bindings, while
-bindings assigned by hand stay. *Super+Alt+Z* arms the assignment mode: the
-next combo with *Super* (for example *Super+3*) binds the focused window, and
-pressing that combo later slides to it. Pressing the focused window's own
-combo unbinds it; *Escape*, the arm chord again, a mouse click or a 2.5 s
-timeout cancels the mode. Assigned combos shadow the built-in bindings.
-
-*Super+W* opens the grid of all frames as live thumbnails: a click or *Enter*
-switches to the selected window, the arrow keys and *H/J/K/L* move the
-selection, *Escape* closes the grid.
-
-*Super+Tab*, *Super+J/K*, the arrow keys and *Alt+Tab* cycle the windows;
-scrolling with *Super* held does the same (in the grid it moves the
-selection). A bare *Super* tap opens the launcher.
-
+A bare *Super* tap opens the launcher. *Super+J/K*, the arrow keys and
+scrolling with *Super* held cycle the windows of the current workspace.
 Key bindings are matched by physical key (evdev keycode), so they behave
 identically in the *us* and *ru* layouts.
 
@@ -79,9 +57,23 @@ oxide msg subscribe --json
 oxide msg focus --json | --id N
 oxide msg layout
 oxide msg action switch-layout next|prev
-oxide msg action cycle|overview|fullscreen|maximize|float-toggle|close-window|quit
-oxide msg action merge-left|merge-right|unmerge
+oxide msg action cycle
+oxide msg action fullscreen on|off|toggle
+oxide msg action master
+oxide msg action swap next|prev
+oxide msg action float-toggle
+oxide msg action tile
+oxide msg action workspace N
+oxide msg action move-workspace N
+oxide msg action close-window
+oxide msg action reload
+oxide msg action quit
 ```
+
+In *state* each window reports its workspace as *frame* (1-based) and the
+number of windows on that workspace as *frame_size*; *slot* is always
+*null* and *mode* is *tile*. *position* and *size* are included for the
+shell's drawing overlay.
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with
 both compositors.
@@ -132,6 +124,21 @@ _OXIDE_SOCKET_
 
 _OXIDE_TERMINAL_
 	Terminal spawned by *Super+Return* (default: *kitty*).
+
+_OXIDE_MASTER_RATIO_
+	Master column width as a fraction of the usable area, between 0.15 and
+	0.85 (default: 0.6).
+
+_OXIDE_GAP_
+	Gap between and around tiled windows in pixels (default: 10).
+
+_OXIDE_BORDER_
+	Border width in pixels (default: 2). Borders are drawn by the
+	compositor, use sharp corners.
+
+_OXIDE_COLOR_FOCUS_, _OXIDE_COLOR_NORMAL_
+	Border colours as *RRGGBB* hex strings (default: *#88C0D0* and
+	*#4C566A*, the Nord palette).
 
 _OXIDE_SHELL_
 	Command for the integrated shell (default: the *rocksy* wrapper, which
