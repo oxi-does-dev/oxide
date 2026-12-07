@@ -139,7 +139,7 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 `OXIDE_SOCKET`). Клиент — тот же бинарь:
 
 ```sh
-oxide msg state                      # {"State":{layout_short,mode,windows[...]}}
+oxide msg state                      # {"State":{layout_short,mode,workspace,workspace_count,windows[...]}}
 oxide msg subscribe --json           # снапшот сразу + событие на каждое изменение
 oxide msg focus --json               # сфокусированное окно
 oxide msg focus --id 3               # сфокусировать окно по id
@@ -167,8 +167,9 @@ oxide msg action quit
 В `state` у окон есть `id`, `app_id`, `title`, `is_focused`, `floating`,
 `fullscreen`, `slot` (всегда `null`), `frame` (номер рабочего пространства,
 с 1), `frame_size` (сколько окон на пространстве), `position` и `size`;
-`mode` — `tile`, `overview` и `assigning` оставлены для совместимости и
-всегда `false`; `layout_short` — строго `us`/`ru` для панели.
+`workspace` — активное пространство (с 1), `workspace_count` — всего
+пространств (9); `mode` — `tile`, `overview` и `assigning` оставлены для
+совместимости и всегда `false`; `layout_short` — строго `us`/`ru` для панели.
 
 ## Особенности и ограничения
 

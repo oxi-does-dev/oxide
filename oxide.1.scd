@@ -80,10 +80,11 @@ oxide msg action reload
 oxide msg action quit
 ```
 
-In *state* each window reports its workspace as *frame* (1-based) and the
-number of windows on that workspace as *frame_size*; *slot* is always
-*null* and *mode* is *tile*. *position* and *size* are included for the
-shell's drawing overlay.
+In *state*, *workspace* is the active workspace (1-based) and
+*workspace_count* is the total number of workspaces (9). Each window
+reports its workspace as *frame* (1-based) and the number of windows on
+that workspace as *frame_size*; *slot* is always *null* and *mode* is
+*tile*. *position* and *size* are included for the shell's drawing overlay.
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with
 both compositors.

@@ -284,7 +284,12 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 
 	buf_puts(b, "{\"State\":{\"layout_short\":");
 	buf_json_string(b, layout);
-	buf_puts(b, ",\"mode\":\"tile\",\"overview\":false,\"assigning\":false,\"windows\":[");
+	buf_puts(b, ",\"mode\":\"tile\",\"overview\":false,\"assigning\":false");
+	/* Active workspace (1-based) and total count: the shell bar draws a
+	 * full 1..N strip, including empty workspaces, so it needs both. */
+	buf_printf(b, ",\"workspace\":%d,\"workspace_count\":%d",
+		   server->workspace + 1, OX_WORKSPACES);
+	buf_puts(b, ",\"windows\":[");
 
 	bool first = true;
 	struct ox_view *view;
