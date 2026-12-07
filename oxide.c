@@ -85,11 +85,10 @@ server_terminate(struct ox_server *server)
 		return;
 	}
 
-	/* Персистентный выход: пишем session.tsv до смерти дисплея, чтобы
-	 * следующий рестарт вернул окна. На живой инстанс не влияет. */
-	if (wl_list_length(&server->views) > 0) {
-		tile_session_save(server);
-	}
+	/* Persist the session on every clean shutdown, even when only
+	 * suspended stand-ins are left: the file must not keep resurrecting
+	 * windows the user already closed in this run. */
+	tile_session_save(server);
 
 	wl_display_terminate(server->wl_display);
 }
