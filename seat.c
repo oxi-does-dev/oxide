@@ -499,7 +499,15 @@ seat_sync_layout(struct ox_seat *seat)
 static void
 handle_modifier_event(struct wlr_keyboard *keyboard, struct ox_seat *seat)
 {
+	uint32_t old = seat->modifiers;
 	seat->modifiers = wlr_keyboard_get_modifiers(keyboard);
+
+	/* Do not carry wheel travel between Super and Super+Alt gestures;
+	 * otherwise a leftover half threshold would fling the window away. */
+	if (((old ^ seat->modifiers) & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT)) != 0) {
+		seat->server->axis_accum = 0.0;
+	}
+
 	wlr_seat_set_keyboard(seat->seat, keyboard);
 	wlr_seat_keyboard_notify_modifiers(seat->seat, &keyboard->modifiers);
 
@@ -967,11 +975,14 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	struct ox_server *server = seat->server;
 
 	/* Super+vertical scroll switches workspaces: wheel up — the previous
-	 * one, wheel down — the next.  Super+horizontal swipe keeps cycling
-	 * the windows of the current workspace. */
+	 * one, wheel down — the next.  With Alt held the same gesture sends
+	 * the focused window to that workspace instead, matching
+	 * Super+Alt+1..9: the view leaves, focus stays here.  Super+horizontal
+	 * swipe keeps cycling the windows of the current workspace. */
 	double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
 
 	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
+	bool move = rotate && (seat->modifiers & WLR_MODIFIER_ALT) != 0;
 	bool horizontal = event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
 	/* Без Super НЕ крутим: горизонтальный свайп двумя пальцами
 	 * срабатывал от случайных касаний у края тачпада — окна
@@ -983,6 +994,8 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 			server->axis_accum -= threshold;
 			if (horizontal) {
 				tile_cycle(server, 1);
+			} else if (move) {
+				tile_move_to_workspace(server, server->workspace + 1);
 			} else {
 				tile_set_workspace(server, server->workspace + 1);
 			}
@@ -991,6 +1004,8 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 			server->axis_accum += threshold;
 			if (horizontal) {
 				tile_cycle(server, -1);
+			} else if (move) {
+				tile_move_to_workspace(server, server->workspace - 1);
 			} else {
 				tile_set_workspace(server, server->workspace - 1);
 			}

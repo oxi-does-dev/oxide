@@ -162,6 +162,10 @@ Supported actions: *spawn* <command>, *signal* <name>, *terminal*,
 *reload*, *resize-master* <percent>, *wallpaper*, *launcher*, *clipboard*,
 *ai*, *dash*, *screenshot*, *record*, *draw-clear* and *draw-color*.
 
+Holding *Super* and turning the vertical wheel switches workspaces; with
+*Alt* held too the focused window is sent to that workspace instead, just
+like *Super+Alt+1*..*Super+Alt+9*.
+
 # ENVIRONMENT
 
 _DISPLAY_
