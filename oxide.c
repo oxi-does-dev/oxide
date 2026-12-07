@@ -70,6 +70,7 @@
 #include "rocksy.h"
 #include "seat.h"
 #include "server.h"
+#include "suspend.h"
 #include "view.h"
 #include "xdg_shell.h"
 #if OXIDE_HAS_XWAYLAND
@@ -445,6 +446,27 @@ main(int argc, char *argv[])
 	if (argc > 1 && strcmp(argv[1], "msg") == 0) {
 		return ipc_client(argc - 1, argv + 1);
 	}
+
+	/* Remember the real executable path now: after a rebuild it may be
+	 * unlinked, and /proc/self/exe would point at the old inode.  A
+	 * reload should pick up the fresh binary at this path. */
+	ssize_t exelen = readlink("/proc/self/exe", server.exe_path, sizeof(server.exe_path) - 1);
+	if (exelen > 0) {
+		server.exe_path[exelen] = '\0';
+		static const char deleted[] = " (deleted)";
+		size_t dlen = sizeof(deleted) - 1;
+		if (exelen > (ssize_t) dlen &&
+		    strcmp(server.exe_path + exelen - dlen, deleted) == 0) {
+			server.exe_path[exelen - dlen] = '\0';
+		}
+	} else {
+		snprintf(server.exe_path, sizeof(server.exe_path), "%s", argv[0]);
+	}
+
+	/* Did we start as a client of another compositor?  If not, the
+	 * WAYLAND_DISPLAY/DISPLAY set later by this process (own socket,
+	 * Xwayland) must not leak into a reload of a TTY session. */
+	server.started_nested = getenv("WAYLAND_DISPLAY") != NULL || getenv("WAYLAND_SOCKET") != NULL;
 
 #ifdef DEBUG
 	server.log_level = WLR_DEBUG;
@@ -883,11 +905,16 @@ main(int argc, char *argv[])
 
 	run_autostart();
 
-	/* Live reload: перечитать сессию предшественника и заново расспавнить
-	 * окна (автостарт шёл выше — системные демоны, не рабочие окна). */
+	/* The saved session is read on every start.  A live reload brings
+	 * the apps back immediately; a normal start (after logout or a
+	 * reboot) shows clickable stand-ins instead, so the desktop is not
+	 * flooded with every app the user had open last time. */
+	tile_restore_load(&server);
 	if (getenv("OXIDE_RESTORE") != NULL) {
-		tile_restore_load(&server);
 		tile_restore_spawn_all(&server);
+	} else {
+		suspend_build_all(&server);
+		tile_arrange(&server);
 	}
 
 #if OXIDE_HAS_XWAYLAND
@@ -957,5 +984,22 @@ end:
 	}
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
+
+	/* Live reload: everything (backend, session, display, clients) is
+	 * gone now, so the fresh instance can take the DRM seat again.  The
+	 * original argv is preserved, so -s/-A/profile flags survive. */
+	if (server.reload_pending) {
+		char **args = calloc((size_t) argc + 1, sizeof(char *));
+		if (args != NULL) {
+			args[0] = server.exe_path;
+			for (int i = 1; i < argc; i++) {
+				args[i] = argv[i];
+			}
+			execv(server.exe_path, args);
+			wlr_log_errno(WLR_ERROR, "oxide: reload exec failed: %s", server.exe_path);
+			free(args);
+		}
+		return 1;
+	}
 	return ret;
 }

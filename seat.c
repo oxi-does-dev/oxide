@@ -49,6 +49,7 @@
 #include "output.h"
 #include "seat.h"
 #include "server.h"
+#include "suspend.h"
 #include "tile.h"
 #include "util.h"
 #include "view.h"
@@ -566,11 +567,11 @@ handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modi
 		}
 	}
 
-	/* Super+1..9 switches workspace, Super+Shift+1..9 moves the focused
+	/* Super+1..9 switches workspace, Super+Alt+1..9 moves the focused
 	 * window there.  The evdev codes are contiguous. */
 	if (keycode >= KEY_1 && keycode <= KEY_9) {
 		int workspace = (int) (keycode - KEY_1);
-		if (shift) {
+		if (alt) {
 			tile_move_to_workspace(server, workspace);
 		} else {
 			tile_set_workspace(server, workspace);
@@ -720,6 +721,25 @@ static bool
 handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t *syms, int nsyms,
 		  uint32_t modifiers)
 {
+	/* A saved (suspended) window is relaunched with Enter while no
+	 * application or layer surface holds the keyboard.  Super+Enter is
+	 * still the "open a terminal" binding.  The keysym is used rather
+	 * than the raw keycode so virtual keyboards (wtype) work too. */
+	bool enter = false;
+	for (int i = 0; i < nsyms; i++) {
+		if (syms[i] == XKB_KEY_Return || syms[i] == XKB_KEY_KP_Enter) {
+			enter = true;
+			break;
+		}
+	}
+	if (enter && (modifiers & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL)) == 0 &&
+	    server->focused == NULL && server->seat->seat->keyboard_state.focused_surface == NULL &&
+	    suspend_has_focus(server)) {
+		if (suspend_activate(server)) {
+			return true;
+		}
+	}
+
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
 		return handle_logo_keybinding(server, keycode, modifiers);
 	}
@@ -1133,11 +1153,13 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	struct wlr_pointer_axis_event *event = data;
 	struct ox_server *server = seat->server;
 
-	/* In the grid, scrolling moves the selection.  Outside it, Super+scroll
-	 * (or a horizontal two-finger swipe on the touchpad) cycles windows. */
+	/* Super+vertical scroll switches workspaces: wheel up — the previous
+	 * one, wheel down — the next.  Super+horizontal swipe keeps cycling
+	 * the windows of the current workspace. */
 	double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
 
 	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
+	bool horizontal = event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
 	/* Без Super НЕ крутим: горизонтальный свайп двумя пальцами
 	 * срабатывал от случайных касаний у края тачпада — окна
 	 * «сами» перескакивали. */
@@ -1146,11 +1168,19 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 		server->axis_accum += event->delta;
 		while (server->axis_accum >= threshold) {
 			server->axis_accum -= threshold;
-			tile_cycle(server, 1);
+			if (horizontal) {
+				tile_cycle(server, 1);
+			} else {
+				tile_set_workspace(server, server->workspace + 1);
+			}
 		}
 		while (server->axis_accum <= -threshold) {
 			server->axis_accum += threshold;
-			tile_cycle(server, -1);
+			if (horizontal) {
+				tile_cycle(server, -1);
+			} else {
+				tile_set_workspace(server, server->workspace - 1);
+			}
 		}
 		if (fabs(server->axis_accum) > 4.0 * threshold) {
 			server->axis_accum = 0.0;
@@ -1389,6 +1419,13 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 				/* Click-to-focus; the click itself is forwarded
 				 * to the application as usual. */
 				seat_set_focus(seat, view);
+			} else if (view == NULL && event->button == BTN_LEFT &&
+				   suspend_click(server, seat->cursor->x, seat->cursor->y)) {
+				/* A suspended-window card was clicked: launch the
+				 * app and swallow the press (and its release). */
+				seat->swallow_button = true;
+				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+				return;
 			}
 		}
 	}

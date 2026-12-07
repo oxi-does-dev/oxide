@@ -17,7 +17,7 @@
  * Super+M makes the focused window the master, Super+H/L adjust the master
  * width by five percent.  Dragging the divider with the mouse does the same.
  *
- * Super+1..9 switches workspace, Super+Shift+1..9 moves the focused window
+ * Super+1..9 switches workspace, Super+Alt+1..9 moves the focused window
  * to one.  Super+Alt+Space detaches a window into floating mode (the only
  * state where windows may overlap), Super+C puts it back into the layout.
  * Super+F is true fullscreen above the panels.
@@ -42,15 +42,19 @@ void tile_place_view(struct ox_view *view);
  * карте: вызывается из commit-путей xdg/xwayland. */
 void tile_float_adopt_natural(struct ox_view *view);
 
-/* Live reload: сохранение сессии, exec-перезапуск и восстановление. */
+/* Session: saving, restoring and live reload. */
 void tile_session_save(struct ox_server *server);
 void tile_restore_load(struct ox_server *server);
+void tile_restore_spawn(const char *app_id);
 void tile_restore_spawn_all(struct ox_server *server);
 bool tile_restore_consume(struct ox_view *view);
 void tile_reload(struct ox_server *server);
 
 /* Recompute the layout and broadcast the state. */
 void tile_arrange(struct ox_server *server);
+
+/* During a workspace slide, the pixel offset of |workspace|; 0 when idle. */
+int tile_anim_dx(struct ox_server *server, int workspace);
 
 /* Focus a view (on its workspace) and raise it. */
 void tile_focus(struct ox_server *server, struct ox_view *view);

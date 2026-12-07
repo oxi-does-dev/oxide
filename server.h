@@ -4,7 +4,6 @@
 #include "config.h"
 
 #include <ctype.h>
-#include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/config.h>
 #include <wlr/util/box.h>
@@ -13,16 +12,23 @@
 /* The simple model has a fixed number of workspaces, one per Super+1..9. */
 #define OX_WORKSPACES 9
 
-/* One window of the saved session (see tile.c): consumed by app-id as
- * clients respawn into the fresh compositor after a self-exec reload. */
+/* One window of the saved session (see tile.c and suspend.c).  On a
+ * normal start it is drawn as a clickable stand-in; after a live reload
+ * the app is respawned and the new client consumes the entry by app id. */
 struct ox_restore_entry {
 	char app_id[96];
+	char title[128];
 	int workspace;         /* 0-based workspace */
 	bool floating;
 	bool fullscreen;
 	bool focused;
-	struct wlr_box box;    /* float box */
+	struct wlr_box box;    /* last frame geometry (float box for floats) */
 	bool used;
+	/* Suspended-window stand-in drawn by suspend.c. */
+	bool launching;
+	struct wlr_scene_tree *suspend_tree;
+	struct wlr_scene_buffer *suspend_buffer;
+	struct wlr_scene_rect *suspend_border;
 };
 
 #include <wlr/types/wlr_idle_inhibit_v1.h>
@@ -49,17 +55,25 @@ struct ox_server {
 	struct wl_display *wl_display;
 	struct wl_list views; // ox_view::link
 
-	/* Live reload (see tile.c): the saved session consumed as clients
-	 * respawn into a fresh compositor after self-exec. */
+	/* Saved session (see tile.c): loaded on every start and either shown
+	 * as stand-ins or respawned after a live reload. */
 	struct ox_restore_entry *restore;
 	int restore_n;
 	int restore_cap;
-	time_t restore_at;     /* когда загрузили: «виновнику» больше N с ждать рано */
 
 	/* Отложенный фокус ресторнутого окна: применяется в view_map
 	 * ПОСЛЕ wl_list_insert (иначе wl_list_remove по не-вставленному
 	 * view = segfault в libwayland-server). */
 	struct ox_view *restore_focus;
+
+	/* Live reload (Super+Alt+R): the old instance shuts down cleanly,
+	 * then main() re-execs |exe_path| with the original arguments.  A
+	 * TTY instance must drop WAYLAND_DISPLAY/DISPLAY inherited from
+	 * itself, otherwise wlroots picks the Wayland backend, finds our own
+	 * stale socket already gone and dies. */
+	bool started_nested;
+	bool reload_pending;
+	char exe_path[4096];
 
 	/* Layer shell (see layer.c). */
 	struct wlr_layer_shell_v1 *layer_shell;
@@ -76,7 +90,10 @@ struct ox_server {
 	 * |views| only. */
 	struct wlr_scene_tree *window_tree;
 	struct wlr_scene_tree *float_tree;
+	struct wlr_scene_tree *suspend_tree; /* saved windows, see suspend.c */
 	struct wlr_scene_tree *fullscreen_tree;
+	int suspend_focus;                   /* index into |restore|, -1 = none */
+	bool suspend_animating;
 	struct ox_view *focused;
 	struct wl_list tiles; // ox_view::tile_link, master first
 	/* Last focused window per workspace, restored on Super+1..9. */
@@ -84,8 +101,19 @@ struct ox_server {
 	int workspace;         /* current workspace, 0-based */
 	double master_ratio;   /* master column width, 0.15 .. 0.85 */
 	struct wlr_box usable_box;
-	/* Accumulator for Super+scroll window cycling (see seat.c). */
+	/* Accumulator for Super+scroll workspace switching (see seat.c). */
 	double axis_accum;
+
+	/* Workspace switch slide animation (see tile.c).  While it runs,
+	 * the outgoing workspace slides out and the incoming one slides in;
+	 * both keep their layout boxes and are drawn with an offset. */
+	struct wl_event_source *anim_timer;
+	bool anim_active;
+	int anim_old_ws;       /* workspace sliding out, -1 when idle */
+	int anim_dir;          /* +1 next workspace, -1 previous */
+	int anim_width;        /* slide distance, pixels */
+	int anim_ms;           /* duration; 0 disables the animation */
+	double anim_start_ms;  /* CLOCK_MONOTONIC, milliseconds */
 
 	/* Integrated shell (see rocksy.c): quickshell as a tracked child,
 	 * respawned on exit with a backoff. */

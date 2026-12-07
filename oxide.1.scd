@@ -13,11 +13,20 @@ oxide - a Wayland kiosk compositor
 Oxide is a Wayland compositor built on cage with a simple master-stack
 window model. Each of the nine workspaces keeps one master window on the
 left and a single stack column on the right; new windows join the bottom of
-the stack. *Super+1*..*Super+9* switch workspaces, *Super+Shift+1*..*9*
+the stack. *Super+1*..*Super+9* switch workspaces, *Super+Alt+1*..*9*
 move the focused window to one. Focus switches on click or with the
-keyboard; windows on other workspaces stay alive but hidden. A live session
-survives a compositor restart: *Super+Alt+R* saves the window model and
-execs a fresh instance.
+keyboard; windows on other workspaces stay alive but hidden. Workspace
+switches are animated with a short slide; *OXIDE_ANIM_MS* controls the
+duration (default 170 ms, 0 disables it).
+
+On a clean exit the window list, including titles and geometry, is saved to
+*$XDG_STATE_HOME/oxide/session.tsv* (usually
+*~/.local/state/oxide/session.tsv*). The next start shows compositor-drawn
+stand-ins for those windows on their workspaces instead of launching them
+all. Click a stand-in or press *Enter* while no window has focus to relaunch
+the application; the new window takes over the saved slot. A live reload
+with *Super+Alt+R* saves the window model and execs a fresh instance,
+relaunching the applications immediately.
 
 Layer-shell panels are supported: background and bottom layers render below
 the windows, top and overlay above; exclusive zones shrink the usable area.
@@ -41,10 +50,11 @@ button* resizes it from the nearest corner. *Super+C* puts a floating or
 fullscreen window back into the layout. A tiled window is pinned to its
 slot and is moved with the keyboard bindings instead.
 
-A bare *Super* tap opens the launcher. *Super+J/K*, the arrow keys and
-scrolling with *Super* held cycle the windows of the current workspace.
-Key bindings are matched by physical key (evdev keycode), so they behave
-identically in the *us* and *ru* layouts.
+A bare *Super* tap opens the launcher. *Super+J/K* and the arrow keys cycle
+the windows of the current workspace. *Super+wheel up/down* switches to the
+previous/next workspace; a horizontal two-finger swipe with *Super* held
+keeps cycling windows. Key bindings are matched by physical key (evdev
+keycode), so they behave identically in the *us* and *ru* layouts.
 
 # IPC
 
@@ -139,6 +149,10 @@ _OXIDE_BORDER_
 _OXIDE_COLOR_FOCUS_, _OXIDE_COLOR_NORMAL_
 	Border colours as *RRGGBB* hex strings (default: *#88C0D0* and
 	*#4C566A*, the Nord palette).
+
+_OXIDE_ANIM_MS_
+	Duration of the workspace slide animation in milliseconds
+	(default: 170). 0 disables the animation.
 
 _OXIDE_SHELL_
 	Command for the integrated shell (default: the *rocksy* wrapper, which

@@ -41,6 +41,8 @@ wlroots        = dependency('wlroots-0.20', fallback: ['wlroots', 'wlroots'])
 wayland_server = dependency('wayland-server')
 xkbcommon      = dependency('xkbcommon')
 libinput       = dependency('libinput')
+pango          = dependency('pangocairo')
+cairo          = dependency('cairo')
 math           = cc.find_library('m')
 
 have_xwayland = wlroots.get_variable(pkgconfig: 'have_xwayland', internal: 'have_xwayland') == 'true'
@@ -100,6 +102,7 @@ oxide_sources = [
   'output.c',
   'rocksy.c',
   'seat.c',
+  'suspend.c',
   'util.c',
   'view.c',
   'xdg_shell.c',
@@ -120,6 +123,8 @@ executable(
     wlroots,
     xkbcommon,
     libinput,
+    pango,
+    cairo,
     math,
   ],
   install: true,

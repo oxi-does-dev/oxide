@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
@@ -30,8 +31,10 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
+#include "output.h"
 #include "seat.h"
 #include "server.h"
+#include "suspend.h"
 #include "tile.h"
 #include "view.h"
 #include "xdg_shell.h"
@@ -128,6 +131,60 @@ view_reparent(struct ox_view *view, struct wlr_scene_tree *parent)
 	}
 }
 
+static double
+now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec / 1000000.0;
+}
+
+/* Eased 0..1 progress of the workspace slide. */
+static double
+anim_eased(struct ox_server *server)
+{
+	if (server->anim_ms <= 0) {
+		return 1.0;
+	}
+	double t = (now_ms() - server->anim_start_ms) / (double) server->anim_ms;
+	if (t < 0.0) {
+		t = 0.0;
+	}
+	if (t > 1.0) {
+		t = 1.0;
+	}
+	return 1.0 - pow(1.0 - t, 3.0);
+}
+
+static int
+anim_in_dx(struct ox_server *server)
+{
+	return (int) lround((double) server->anim_dir * server->anim_width * (1.0 - anim_eased(server)));
+}
+
+static int
+anim_out_dx(struct ox_server *server)
+{
+	return (int) lround((double) -server->anim_dir * server->anim_width * anim_eased(server));
+}
+
+/* Offset for |workspace| during the slide: the incoming workspace starts
+ * one screen away and the outgoing one leaves in the other direction. */
+int
+tile_anim_dx(struct ox_server *server, int workspace)
+{
+	if (!server->anim_active) {
+		return 0;
+	}
+	if (workspace == server->workspace) {
+		return anim_in_dx(server);
+	}
+	if (workspace == server->anim_old_ws) {
+		return anim_out_dx(server);
+	}
+	return 0;
+}
+
 /* Move and resize a managed view, and draw its border.  The client is
  * reconfigured too; identical configures are suppressed in view_set_core. */
 static void
@@ -138,10 +195,15 @@ apply_view(struct ox_server *server, struct ox_view *view, struct wlr_box box, b
 		return;
 	}
 
+	int dx = 0;
+	if (server->anim_active) {
+		dx = tile_anim_dx(server, view->workspace);
+	}
+
 	view_set_core(view, box.x, box.y, box.width, box.height, maximized);
 	view_reparent(view, parent);
 	wlr_scene_node_set_enabled(&view->scene_tree->node, true);
-	wlr_scene_node_set_position(&view->scene_tree->node, box.x, box.y);
+	wlr_scene_node_set_position(&view->scene_tree->node, box.x + dx, box.y);
 	view_set_border(view, box.width, box.height, view == server->focused, border);
 }
 
@@ -151,6 +213,98 @@ hide_view(struct ox_view *view)
 	if (view->scene_tree != NULL) {
 		wlr_scene_node_set_enabled(&view->scene_tree->node, false);
 	}
+}
+
+/* Stop the slide, snapping the incoming workspace to its boxes and
+ * hiding the outgoing one. */
+static void
+anim_finish(struct ox_server *server)
+{
+	if (!server->anim_active) {
+		return;
+	}
+
+	struct ox_view *view;
+	wl_list_for_each (view, &server->views, link) {
+		if (view->scene_tree == NULL) {
+			continue;
+		}
+		if (view->workspace == server->workspace) {
+			wlr_scene_node_set_position(&view->scene_tree->node, view->lx, view->ly);
+			wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+		} else if (view->workspace == server->anim_old_ws) {
+			hide_view(view);
+		}
+	}
+
+	server->anim_active = false;
+	server->anim_old_ws = -1;
+	if (server->anim_timer != NULL) {
+		wl_event_source_timer_update(server->anim_timer, 0);
+	}
+	suspend_set_animating(server, false);
+}
+
+static int
+anim_timer_cb(void *data)
+{
+	struct ox_server *server = data;
+	if (!server->anim_active) {
+		return 0;
+	}
+
+	bool done = now_ms() - server->anim_start_ms >= (double) server->anim_ms;
+	int in_dx = done ? 0 : anim_in_dx(server);
+	int out_dx = anim_out_dx(server);
+
+	struct ox_view *view;
+	wl_list_for_each (view, &server->views, link) {
+		if (!view_is_managed(view) || !view->on_stage || view->scene_tree == NULL) {
+			continue;
+		}
+		if (view->workspace == server->workspace) {
+			wlr_scene_node_set_position(&view->scene_tree->node, view->lx + in_dx, view->ly);
+		} else if (view->workspace == server->anim_old_ws) {
+			wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+			wlr_scene_node_set_position(&view->scene_tree->node, view->lx + out_dx, view->ly);
+		}
+	}
+
+	suspend_update(server);
+
+	struct ox_output *output;
+	wl_list_for_each (output, &server->outputs, link) {
+		wlr_output_schedule_frame(output->wlr_output);
+	}
+
+	if (done) {
+		anim_finish(server);
+	} else if (server->anim_timer != NULL) {
+		wl_event_source_timer_update(server->anim_timer, 8);
+	}
+	return 0;
+}
+
+/* Prepare a slide from |old_ws| to |new_ws|.  Called before the workspace
+ * changes, so tile_arrange() can keep the outgoing views enabled. */
+static void
+anim_begin(struct ox_server *server, int old_ws, int new_ws)
+{
+	if (server->anim_ms <= 0 || server->anim_timer == NULL) {
+		return;
+	}
+	if (server->anim_active) {
+		anim_finish(server);
+	}
+
+	struct wlr_box usable, full;
+	tile_geometry(server, &usable, &full);
+	server->anim_active = true;
+	server->anim_old_ws = old_ws;
+	server->anim_dir = new_ws > old_ws ? 1 : -1;
+	server->anim_width = usable.width > 0 ? usable.width : 1280;
+	server->anim_start_ms = now_ms();
+	wl_event_source_timer_update(server->anim_timer, 8);
 }
 
 static void
@@ -344,7 +498,14 @@ tile_arrange(struct ox_server *server)
 			continue;
 		}
 		if (view->workspace != ws) {
-			hide_view(view);
+			/* Keep the outgoing workspace on screen while it
+			 * slides away; everything else may be hidden now. */
+			if (server->anim_active && view->workspace == server->anim_old_ws &&
+			    view->scene_tree != NULL) {
+				wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+			} else {
+				hide_view(view);
+			}
 			continue;
 		}
 		if (view->fullscreen) {
@@ -389,6 +550,8 @@ tile_arrange(struct ox_server *server)
 	    server->focused->on_stage && server->focused->scene_tree != NULL) {
 		wlr_scene_node_raise_to_top(&server->focused->scene_tree->node);
 	}
+
+	suspend_update(server);
 
 	wlr_log(WLR_DEBUG, "tile: workspace %d, %d tile(s), usable %dx%d at %d,%d",
 		ws + 1, n, usable.width, usable.height, usable.x, usable.y);
@@ -709,7 +872,11 @@ tile_set_workspace(struct ox_server *server, int workspace)
 	if (workspace < 0 || workspace >= OX_WORKSPACES || workspace == server->workspace) {
 		return;
 	}
+	anim_begin(server, server->workspace, workspace);
 	server->workspace = workspace;
+	if (server->anim_active) {
+		suspend_set_animating(server, true);
+	}
 	focus_on(server, workspace);
 	tile_arrange(server);
 }
@@ -984,30 +1151,87 @@ mdelay(long ms)
 	nanosleep(&ts, NULL);
 }
 
-extern char **environ;
+static void
+ensure_dir(const char *path)
+{
+	char buf[512];
+	snprintf(buf, sizeof(buf), "%s", path);
+	for (char *p = buf + 1; *p != '\0'; p++) {
+		if (*p != '/') {
+			continue;
+		}
+		*p = '\0';
+		mkdir(buf, 0755);
+		*p = '/';
+	}
+	mkdir(buf, 0755);
+}
+
+static void
+runtime_session_path(char *session, size_t session_len)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (runtime != NULL && runtime[0] != '\0') {
+		snprintf(session, session_len, "%s/oxide/session.tsv", runtime);
+	} else if (session_len > 0) {
+		session[0] = '\0';
+	}
+}
 
 static void
 restore_paths(char *session, size_t session_len, char *apps, size_t apps_len)
 {
 	const char *home = getenv("HOME");
-	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	if (runtime != NULL) {
-		char dir[512];
-		snprintf(dir, sizeof(dir), "%s/oxide", runtime);
-		mkdir(dir, 0755);
-	}
+	const char *state = getenv("XDG_STATE_HOME");
 	if (session != NULL) {
-		if (runtime != NULL) {
-			snprintf(session, session_len, "%s/oxide/session.tsv", runtime);
+		/* Durable, like driftwm: the session survives a logout. */
+		if (state != NULL && state[0] == '/') {
+			snprintf(session, session_len, "%s/oxide/session.tsv", state);
+		} else if (home != NULL) {
+			snprintf(session, session_len, "%s/.local/state/oxide/session.tsv", home);
 		} else {
-			snprintf(session, session_len, "%s/.cache/oxide-session.tsv",
-				 home != NULL ? home : "/tmp");
+			snprintf(session, session_len, "/tmp/oxide-session.tsv");
+		}
+		char *slash = strrchr(session, '/');
+		if (slash != NULL && slash != session) {
+			char dir[512];
+			size_t len = (size_t) (slash - session);
+			if (len < sizeof(dir)) {
+				memcpy(dir, session, len);
+				dir[len] = '\0';
+				ensure_dir(dir);
+			}
 		}
 	}
 	if (apps != NULL) {
 		snprintf(apps, apps_len, "%s/.config/oxide/restore-apps",
 			 home != NULL ? home : "/tmp");
 	}
+}
+
+static void
+sanitize_field(char *dst, size_t len, const char *src)
+{
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t j = 0;
+	for (size_t i = 0; src[i] != '\0' && j + 1 < len; i++) {
+		char c = src[i];
+		dst[j++] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
+	}
+	dst[j] = '\0';
+}
+
+static void
+save_line(FILE *f, const char *app_id, const char *title, int workspace, bool floating, bool fullscreen,
+	  bool focused, const struct wlr_box *box)
+{
+	char clean[128];
+	sanitize_field(clean, sizeof(clean), title);
+	fprintf(f, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", app_id, workspace, floating ? 1 : 0,
+		fullscreen ? 1 : 0, focused ? 1 : 0, box->x, box->y, box->width, box->height, clean);
 }
 
 static void
@@ -1021,14 +1245,19 @@ save_entry(FILE *f, struct ox_server *server, struct ox_view *view)
 		free(app_id);
 		return;
 	}
-	static const struct wlr_box ZERO_BOX;
-	const struct wlr_box *box = view->floating ? &view->float_box : &ZERO_BOX;
-	fprintf(f, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
-		app_id, view->workspace,
-		view->floating ? 1 : 0,
-		view->fullscreen ? 1 : 0,
-		view == server->focused ? 1 : 0,
-		box->x, box->y, box->width, box->height);
+	char *title = view_get_title(view);
+
+	struct wlr_box box;
+	if (view->floating && view->float_box.width > 0 && view->float_box.height > 0) {
+		box = view->float_box;
+	} else if (view->conf_w > 0 && view->conf_h > 0) {
+		box = (struct wlr_box){.x = view->lx, .y = view->ly, .width = view->conf_w, .height = view->conf_h};
+	} else {
+		box = server->usable_box;
+	}
+	save_line(f, app_id, title, view->workspace, view->floating, view->fullscreen,
+		  view == server->focused, &box);
+	free(title);
 	free(app_id);
 }
 
@@ -1044,8 +1273,19 @@ tile_session_save(struct ox_server *server)
 		return;
 	}
 
-	/* Tiled windows first, in layout order, so the master/stack order
-	 * survives the restart; floating windows follow. */
+	/* Stand-ins that were never relaunched, then the live windows.  Tiled
+	 * windows first, in layout order, so the master/stack order survives;
+	 * floating windows follow. */
+	for (int i = 0; i < server->restore_n; i++) {
+		struct ox_restore_entry *entry = &server->restore[i];
+		if (entry->used) {
+			continue;
+		}
+		bool focused = server->focused == NULL && i == server->suspend_focus;
+		save_line(f, entry->app_id, entry->title, entry->workspace, entry->floating,
+			  entry->fullscreen, focused, &entry->box);
+	}
+
 	struct ox_view *view;
 	wl_list_for_each (view, &server->tiles, tile_link) {
 		save_entry(f, server, view);
@@ -1067,6 +1307,14 @@ tile_restore_load(struct ox_server *server)
 
 	FILE *f = fopen(path, "r");
 	if (f == NULL) {
+		/* Migrate the old runtime-only session file, if any. */
+		char legacy[512];
+		runtime_session_path(legacy, sizeof(legacy));
+		if (legacy[0] != '\0') {
+			f = fopen(legacy, "r");
+		}
+	}
+	if (f == NULL) {
 		return;
 	}
 
@@ -1082,10 +1330,10 @@ tile_restore_load(struct ox_server *server)
 
 	char line[1024];
 	while (fgets(line, sizeof(line), f) != NULL) {
-		char id[96];
+		char id[96], title[128] = "";
 		int ws = 0, fl = 0, fs = 0, fo = 0, x = 0, y = 0, w = 0, h = 0;
-		int n = sscanf(line, "%94[^\t]\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
-			       id, &ws, &fl, &fs, &fo, &x, &y, &w, &h);
+		int n = sscanf(line, "%94[^\t]\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%127[^\n]", id, &ws, &fl, &fs,
+			       &fo, &x, &y, &w, &h, title);
 		if (n < 1 || id[0] == '\0' || restore_app_skip(id)) {
 			continue;
 		}
@@ -1100,6 +1348,7 @@ tile_restore_load(struct ox_server *server)
 		}
 		struct ox_restore_entry e = {0};
 		snprintf(e.app_id, sizeof(e.app_id), "%s", id);
+		sanitize_field(e.title, sizeof(e.title), title);
 		e.workspace = ws;
 		if (e.workspace < 0 || e.workspace >= OX_WORKSPACES) {
 			e.workspace = 0;
@@ -1111,13 +1360,11 @@ tile_restore_load(struct ox_server *server)
 		server->restore[server->restore_n++] = e;
 	}
 	fclose(f);
-	unlink(path);
-	server->restore_at = time(NULL);
 	wlr_log(WLR_INFO, "oxide: restoring %d saved window(s)", server->restore_n);
 }
 
-static void
-restore_spawn_one(const char *app_id)
+void
+tile_restore_spawn(const char *app_id)
 {
 	char apps[512], cmd[768];
 	bool mapped = false;
@@ -1168,7 +1415,12 @@ void
 tile_restore_spawn_all(struct ox_server *server)
 {
 	for (int i = 0; i < server->restore_n; i++) {
-		restore_spawn_one(server->restore[i].app_id);
+		struct ox_restore_entry *entry = &server->restore[i];
+		if (entry->used || entry->launching) {
+			continue;
+		}
+		entry->launching = true;
+		tile_restore_spawn(entry->app_id);
 		mdelay(60);
 	}
 }
@@ -1180,27 +1432,35 @@ tile_restore_consume(struct ox_view *view)
 	if (server->restore == NULL || server->restore_n <= 0) {
 		return false;
 	}
-	if (server->restore_at != 0 && time(NULL) - server->restore_at > 15) {
-		return false;
-	}
 
 	char *app_id = view_get_app_id(view);
 	if (app_id == NULL) {
 		return false;
 	}
 
-	struct ox_restore_entry *match = NULL;
+	/* Only a window that was explicitly relaunched from its stand-in
+	 * (or by the live-reload spawner) takes over a saved slot.  An app
+	 * the user starts by hand is just a new window and leaves the
+	 * remaining suspended copies alone. */
+	int match_index = -1;
 	for (int i = 0; i < server->restore_n; i++) {
-		if (!server->restore[i].used && strcasecmp(server->restore[i].app_id, app_id) == 0) {
-			match = &server->restore[i];
-			match->used = true;
+		if (server->restore[i].used || !server->restore[i].launching) {
+			continue;
+		}
+		if (strcasecmp(server->restore[i].app_id, app_id) == 0) {
+			match_index = i;
 			break;
 		}
 	}
 	free(app_id);
-	if (match == NULL) {
+	if (match_index < 0) {
 		return false;
 	}
+
+	struct ox_restore_entry *match = &server->restore[match_index];
+	match->used = true;
+	match->launching = false;
+	suspend_remove(server, match_index);
 
 	view->workspace = match->workspace;
 	if (match->floating) {
@@ -1227,39 +1487,27 @@ tile_restore_consume(struct ox_view *view)
 void
 tile_reload(struct ox_server *server)
 {
-	if (server == NULL) {
+	if (server == NULL || server->reload_pending) {
 		return;
 	}
 	wlr_log(WLR_INFO, "oxide: reload requested, saving session");
 	tile_session_save(server);
 
-	if (server->shell_pid > 0) {
-		kill(-server->shell_pid, SIGTERM);
-	}
-	while (waitpid(-1, NULL, WNOHANG) > 0);
-	if (server->shell_pid > 0) {
-		mdelay(250);
-		while (waitpid(-1, NULL, WNOHANG) > 0);
-		if (kill(server->shell_pid, 0) == 0) {
-			kill(-server->shell_pid, SIGKILL);
-			mdelay(50);
-		}
-	}
-
 	setenv("OXIDE_RESTORE", "1", true);
-	const char *accel = getenv("OXIDE_ACCEL");
-	if (accel == NULL) {
-		accel = getenv("KSY_ACCEL");
+	/* The old instance exported its own Wayland socket and Xwayland
+	 * DISPLAY.  On a TTY these are stale the moment we re-exec, and
+	 * wlroots prefers the Wayland/X11 backend over the DRM session
+	 * when they are set.  A genuinely nested instance keeps them. */
+	if (!server->started_nested) {
+		unsetenv("WAYLAND_DISPLAY");
+		unsetenv("WAYLAND_SOCKET");
+		unsetenv("DISPLAY");
 	}
-	if (accel == NULL) {
-		accel = "-0.5";
-	}
-	char accelbuf[32];
-	snprintf(accelbuf, sizeof(accelbuf), "%s", accel);
-	char *args[] = { (char *) "oxide", (char *) "-s", (char *) "-a", accelbuf, NULL };
-	execve("/proc/self/exe", args, environ);
 
-	wlr_log_errno(WLR_ERROR, "oxide: reload exec failed, terminating");
+	/* Shut down cleanly (this releases DRM master and the libseat
+	 * session) and let main() exec the fresh binary.  Exec'ing in place
+	 * while still holding the seat made the new instance fail to start. */
+	server->reload_pending = true;
 	wl_display_terminate(server->wl_display);
 }
 
@@ -1289,26 +1537,47 @@ tile_init(struct ox_server *server)
 	server->workspace = 0;
 	server->axis_accum = 0.0;
 	server->usable_box = (struct wlr_box){0};
+	server->anim_active = false;
+	server->anim_old_ws = -1;
+	server->anim_ms = 170;
+	const char *anim = getenv("OXIDE_ANIM_MS");
+	if (anim != NULL && anim[0] != '\0') {
+		char *end = NULL;
+		long value = strtol(anim, &end, 10);
+		if (end != anim && value >= 0 && value <= 2000) {
+			server->anim_ms = (int) value;
+		}
+	}
+	server->anim_timer =
+		wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), anim_timer_cb, server);
 	for (int i = 0; i < OX_WORKSPACES; i++) {
 		server->ws_focus[i] = NULL;
 	}
 
 	server->layer_background_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->layer_bottom_tree = wlr_scene_tree_create(&server->scene->tree);
+	server->suspend_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->window_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->float_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->layer_top_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->fullscreen_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->layer_overlay_tree = wlr_scene_tree_create(&server->scene->tree);
 	if (server->layer_background_tree == NULL || server->layer_bottom_tree == NULL ||
-	    server->window_tree == NULL || server->float_tree == NULL || server->layer_top_tree == NULL ||
-	    server->fullscreen_tree == NULL || server->layer_overlay_tree == NULL) {
+	    server->window_tree == NULL || server->float_tree == NULL || server->suspend_tree == NULL ||
+	    server->layer_top_tree == NULL || server->fullscreen_tree == NULL ||
+	    server->layer_overlay_tree == NULL) {
 		wlr_log(WLR_ERROR, "Failed to create the scene trees");
 	}
+	server->suspend_focus = -1;
+	server->suspend_animating = false;
 }
 
 void
 tile_destroy(struct ox_server *server)
 {
+	if (server->anim_timer != NULL) {
+		wl_event_source_remove(server->anim_timer);
+		server->anim_timer = NULL;
+	}
 	/* The scene owns every node; nothing to free here. */
 }
