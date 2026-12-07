@@ -1,0 +1,36 @@
+# Oxide configuration.
+#
+# Copy to ~/.config/oxide/config (or $XDG_CONFIG_HOME/oxide/config) and
+# uncomment what you want to change.  OXIDE_* environment variables and
+# command-line flags override these values.
+
+# workspaces = 9
+# gap = 10
+# border = 2
+# master_ratio = 0.6
+# anim_ms = 170
+# xwayland = true
+
+# terminal = kitty
+# terminal_alt = alacritty
+# lock = swaylock -f -c 0a0f0f --grace-sec 2 -K
+# volume_up = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+
+# volume_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
+# volume_mute = wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+# color_focus = #88C0D0
+# color_normal = #4C566A
+
+# Empty means the built-in rocksy wrapper; off disables the shell;
+# anything else is run with sh -c.
+# shell = off
+
+# Override the built-in chord table.  The last binding for a chord wins;
+# `none` unbinds it.  Raw evdev codes are accepted as key:25 or 0x19.
+#
+# [keys]
+# super+Return = terminal
+# super+p = spawn wofi --show drun
+# super+alt+1 = move-workspace 1
+# super+bracketleft = workspace-prev
+# super+bracketright = workspace-next
+# super+F1 = spawn $HOME/.local/bin/my-helper

@@ -54,10 +54,11 @@ XKB_DEFAULT_OPTIONS=grp:caps_toggle,caps:shift \
 `OXIDE_ACCEL`, `OXIDE_PROFILE`, `OXIDE_BIN` переопределяют параметры.
 Старое имя `oksy` оставлено симлинком.
 
-Раскладка настраивается переменными окружения: `OXIDE_MASTER_RATIO`
-(доля мастера, 0.15..0.85, по умолчанию 0.6), `OXIDE_GAP` (зазор, 10),
-`OXIDE_BORDER` (рамка, 2), `OXIDE_COLOR_FOCUS` и `OXIDE_COLOR_NORMAL`
-(цвета рамки, по умолчанию Nord `#88C0D0` и `#4C566A`).
+Раскладка настраивается в `~/.config/oxide/config` (см. ниже) или
+переменными окружения: `OXIDE_MASTER_RATIO` (доля мастера, 0.15..0.85, по
+умолчанию 0.6), `OXIDE_GAP` (зазор, 10), `OXIDE_BORDER` (рамка, 2),
+`OXIDE_COLOR_FOCUS` и `OXIDE_COLOR_NORMAL` (цвета рамки, по умолчанию Nord
+`#88C0D0` и `#4C566A`).
 
 После старта композитор читает `~/.config/oxide/autostart` (по одной
 команде `sh -c` на строку) и запускает команды отдельными сессиями.
@@ -78,6 +79,61 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 
 `$HOME/bin/rocksy reload` остаётся рабочим и как ручной перезапуск шелла.
 
+## Конфигурация
+
+Все настройки читаются из `$XDG_CONFIG_HOME/oxide/config` (обычно
+`~/.config/oxide/config`), затем перекрываются переменными `OXIDE_*`.
+Формат — `ключ = значение`, комментарии с `#`:
+
+```ini
+workspaces = 9          # 1..32, сколько ячеек рисует бар
+gap = 10                # зазор между окнами
+border = 2              # рамка окна
+master_ratio = 0.6      # ширина мастер-колонки
+anim_ms = 170           # слайд пространств, 0 — выключить
+xwayland = true
+
+terminal = kitty
+terminal_alt = alacritty
+lock = swaylock -f -c 0a0f0f --grace-sec 2 -K
+volume_up = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+
+volume_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
+volume_mute = wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+color_focus = #88C0D0
+color_normal = #4C566A
+
+# Пусто — встроенный запуск rocksy; off — без шелла;
+# иначе команда, запускаемая через sh -c.
+# shell = off
+
+[keys]
+super+Return = terminal
+super+p = spawn wofi --show drun
+super+alt+1 = move-workspace 1
+super+bracketleft = workspace-prev
+super+bracketright = workspace-next
+```
+
+Секция `[keys]` полностью перекрывает встроенную таблицу: тот же аккорд
+заменяет действие, `none` — отвязывает клавишу. Аккорд состоит из
+модификаторов (`super`, `alt`, `ctrl`, `shift`) и имени клавиши (`a`..`z`,
+`0`..`9`, `Return`, `space`, `Left`, `F1`..`F12`, `minus`, `bracketleft`
+и т.п.); можно задать evdev-код как `key:25` или `0x19`.
+
+Действия: `spawn <команда>`, `signal <имя>`, `terminal`, `terminal-alt`,
+`lock`, `close`, `quit`, `workspace N`, `move-workspace N`,
+`workspace-prev|next`, `move-workspace-prev|next`, `float`, `fullscreen`,
+`zoom`, `tile`, `cycle-prev|next`, `swap-prev|next`, `reload`,
+`resize-master -N|+N` (проценты), `wallpaper`, `launcher`, `clipboard`,
+`ai`, `dash`, `screenshot`, `record`, `draw-clear`, `draw-color`.
+
+Переменные окружения: `OXIDE_WORKSPACES`, `OXIDE_GAP`, `OXIDE_BORDER`,
+`OXIDE_MASTER_RATIO`, `OXIDE_ANIM_MS`, `OXIDE_XWAYLAND`,
+`OXIDE_TERMINAL`, `OXIDE_TERMINAL_ALT`, `OXIDE_LOCK`, `OXIDE_VOLUME_UP`,
+`OXIDE_VOLUME_DOWN`, `OXIDE_VOLUME_MUTE`, `OXIDE_SHELL`,
+`OXIDE_COLOR_FOCUS`, `OXIDE_COLOR_NORMAL`. `OXIDE_CONFIG` указывает
+альтернативный файл конфигурации (удобно для тестов и вложенного запуска).
+
 ## Горячие клавиши
 
 | Клавиши | Действие |
@@ -95,7 +151,7 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+Shift+J/K` | поменять окно местами со следующим/предыдущим в стеке |
 | `Super+Ctrl+H/L` | уже / шире мастер-колонка |
 | перетащить границу ЛКМ | то же самое мышью |
-| `Super+1`..`Super+9` | перейти на рабочее пространство |
+| `Super+1`..`Super+9` | перейти на рабочее пространство (до `workspaces`) |
 | `Super+wheel up/down` | предыдущее / следующее рабочее пространство |
 | `Super+Alt+1`..`Super+Alt+9` | перенести окно на пространство |
 | `Super+Alt+Left/Right` | перенести окно на соседнее пространство |
@@ -108,6 +164,10 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 | `Super+L` | lock (интегрированный шелл, иначе swaylock) |
 | `Super+Alt+R` | сохранить сессию и перезапустить oxide |
 | медиа-клавиши | громкость, mute |
+
+Встроенные бинды — лишь значения по умолчанию; секция `[keys]` в
+`~/.config/oxide/config` заменяет любой аккорд или действие (см.
+«Конфигурация»).
 
 Клик фокусирует окно и передаётся приложению; наведение курсора фокус не
 меняет. Колесо мыши с зажатым `Super` переключает окна в стеке.
@@ -151,8 +211,8 @@ oxide msg action master              # сделать окно мастером
 oxide msg action swap next|prev      # поменять местами в стеке
 oxide msg action float-toggle        # отцепить/вернуть окно
 oxide msg action tile                # вернуть окно в раскладку
-oxide msg action workspace N         # перейти на пространство 1..9
-oxide msg action move-workspace N    # перенести окно на пространство 1..9
+oxide msg action workspace N         # перейти на пространство (1..workspaces)
+oxide msg action move-workspace N    # перенести окно на пространство (1..workspaces)
 oxide msg action wallpaper           # сменить обои (сигнал шеллу)
 oxide msg action close-window
 oxide msg action reload              # сохранить сессию и перезапустить
@@ -168,7 +228,7 @@ oxide msg action quit
 `fullscreen`, `slot` (всегда `null`), `frame` (номер рабочего пространства,
 с 1), `frame_size` (сколько окон на пространстве), `position` и `size`;
 `workspace` — активное пространство (с 1), `workspace_count` — всего
-пространств (9); `mode` — `tile`, `overview` и `assigning` оставлены для
+пространств (из `workspaces`, по умолчанию 9); `mode` — `tile`, `overview` и `assigning` оставлены для
 совместимости и всегда `false`; `layout_short` — строго `us`/`ru` для панели.
 
 ## Особенности и ограничения
@@ -184,7 +244,10 @@ oxide msg action quit
 
 ## Файлы
 
-- `tile.c` — master-stack раскладка, рабочие пространства, floating, сессия;
+- `tile.c` — master-stack раскладка, рабочие пространства, floating;
+- `settings.c` — конфиг `~/.config/oxide/config` и `OXIDE_*`;
+- `keybind.c` — таблица горячих клавиш и секция `[keys]`;
+- `suspend.c` — карточки сохранённой сессии;
 - `layer.c` — layer-shell, usable area, фокус панелей;
 - `ipc.c` — `oxide msg`, подписка и снапшоты;
 - `seat.c` — бинды, XKB-раскладка, указатель;

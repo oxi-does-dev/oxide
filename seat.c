@@ -45,6 +45,7 @@
 #endif
 
 #include "ipc.h"
+#include "keybind.h"
 #include "layer.h"
 #include "output.h"
 #include "seat.h"
@@ -507,216 +508,28 @@ handle_modifier_event(struct wlr_keyboard *keyboard, struct ox_seat *seat)
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
 
-static const char *
-terminal_cmd(void)
-{
-	const char *terminal = getenv("OXIDE_TERMINAL");
-	return (terminal != NULL && *terminal != '\0') ? terminal : "kitty";
-}
-
 static bool
 handle_media_keybinding(struct ox_server *server, xkb_keysym_t sym)
 {
-	(void) server;
-
 	switch (sym) {
 	case XKB_KEY_XF86AudioRaiseVolume:
-		ox_spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+");
+		ox_spawn(server->settings.volume_up);
 		return true;
 	case XKB_KEY_XF86AudioLowerVolume:
-		ox_spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-");
+		ox_spawn(server->settings.volume_down);
 		return true;
 	case XKB_KEY_XF86AudioMute:
-		ox_spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+		ox_spawn(server->settings.volume_mute);
 		return true;
 	default:
 		return false;
 	}
 }
 
-/* Super-based actions, mirroring the driftwm bindings the user is used to
- * (see ~/.config/driftwm/config.toml).  Bindings match evdev keycodes, so
- * the layout (us/ru) does not matter: the same physical keys always fire. */
-static bool
-handle_logo_keybinding(struct ox_server *server, uint32_t keycode, uint32_t modifiers)
-{
-	bool shift = (modifiers & WLR_MODIFIER_SHIFT) != 0;
-	bool alt = (modifiers & WLR_MODIFIER_ALT) != 0;
-	bool ctrl = (modifiers & WLR_MODIFIER_CTRL) != 0;
-
-	/* Super+Alt+Space detaches the focused window into floating mode;
-	 * Super+Alt+R saves the session and execs a fresh compositor. */
-	if (alt) {
-		if (keycode == KEY_SPACE) {
-			tile_toggle_floating(server);
-			return true;
-		}
-		if (keycode == KEY_R && !shift && !ctrl) {
-			tile_reload(server);
-			return true;
-		}
-		if (!shift && !ctrl) {
-			if (keycode == KEY_LEFT) {
-				tile_move_to_workspace(server, server->workspace - 1);
-				return true;
-			}
-			if (keycode == KEY_RIGHT) {
-				tile_move_to_workspace(server, server->workspace + 1);
-				return true;
-			}
-		}
-	}
-
-	/* Super+1..9 switches workspace, Super+Alt+1..9 moves the focused
-	 * window there.  The evdev codes are contiguous. */
-	if (keycode >= KEY_1 && keycode <= KEY_9) {
-		int workspace = (int) (keycode - KEY_1);
-		if (alt) {
-			tile_move_to_workspace(server, workspace);
-		} else {
-			tile_set_workspace(server, workspace);
-		}
-		return true;
-	}
-
-	switch (keycode) {
-	case KEY_ENTER:
-	case KEY_KPENTER:
-		ox_spawn(terminal_cmd());
-		return true;
-	case KEY_T:
-		if (shift) {
-			ox_spawn("alacritty");
-		} else {
-			ox_spawn("kitty");
-		}
-		return true;
-	case KEY_Q:
-		if (shift) {
-			server_terminate(server);
-		} else {
-			tile_close_current(server);
-		}
-		return true;
-	case KEY_W:
-		if (shift) {
-			/* Rotate the shell wallpaper. */
-			ox_signal("wallpaper");
-		} else {
-			tile_zoom_master(server);
-		}
-		return true;
-	case KEY_D:
-		ox_signal("launcher");
-		return true;
-	case KEY_V:
-		if (shift) {
-			/* Диктовка: сказал — текст печатается в активное окно. */
-			ox_spawn_home(".local/bin/vox-capture", "--wtype");
-			return true;
-		}
-		ox_signal("clipboard");
-		return true;
-	case KEY_A:
-		if (!shift) {
-			ox_signal("ai");
-			return true;
-		}
-		return false;
-	case KEY_F:
-		tile_toggle_fullscreen(server);
-		return true;
-	case KEY_M:
-	case KEY_X:
-		/* Driftwm's "fit-window": in the tiling model that means the
-		 * window becomes the master of its workspace. */
-		tile_zoom_master(server);
-		return true;
-	case KEY_C:
-		if (shift) {
-			ox_spawn_home(".local/bin/rocksy-picker", "-a -f hex -q");
-		} else {
-			tile_tile_current(server);
-		}
-		return true;
-	case KEY_S:
-		if (shift) {
-			ox_spawn_home(".local/bin/driftshell-shot", NULL);
-			return true;
-		}
-		ox_signal("dash");
-		return true;
-	case KEY_R:
-		if (shift) {
-			ox_spawn_home(".local/bin/driftshell-record", NULL);
-			return true;
-		}
-		return false;
-	case KEY_G:
-		if (shift) {
-			ox_signal("drawclear");
-			return true;
-		}
-		if (ctrl) {
-			ox_signal("drawcolor");
-			return true;
-		}
-		return false;
-	case KEY_H:
-		if (ctrl) {
-			tile_resize_master(server, -0.05);
-			return true;
-		}
-		return false;
-	case KEY_L:
-		if (ctrl) {
-			tile_resize_master(server, 0.05);
-			return true;
-		}
-		/* Rice-lock: integrated shell draws the lock surface
-		 * (ext_session_lock_v1 + PAM).  If the shell is down, fall back
-		 * to swaylock. */
-		if (server->shell_pid > 0 && kill(server->shell_pid, 0) == 0) {
-			ox_signal("lock");
-		} else {
-			ox_spawn("swaylock -f -c 0a0f0f --grace-sec 2 -K");
-		}
-		return true;
-	case KEY_LEFT:
-	case KEY_K:
-		if (shift) {
-			tile_swap(server, -1);
-		} else {
-			tile_cycle(server, -1);
-		}
-		return true;
-	case KEY_RIGHT:
-	case KEY_J:
-		if (shift) {
-			tile_swap(server, 1);
-		} else {
-			tile_cycle(server, 1);
-		}
-		return true;
-	case KEY_UP:
-		if (shift) {
-			tile_swap(server, -1);
-		} else {
-			tile_cycle(server, -1);
-		}
-		return true;
-	case KEY_DOWN:
-		if (shift) {
-			tile_swap(server, 1);
-		} else {
-			tile_cycle(server, 1);
-		}
-		return true;
-	default:
-		return false;
-	}
-}
-
+/* Super-based actions are table-driven: see keybind.c and the [keys]
+ * section of ~/.config/oxide/config.  This handler only keeps the pieces
+ * that must react to keysyms rather than evdev keycodes (suspended-window
+ * Enter, VT switches, media keys). */
 static bool
 handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t *syms, int nsyms,
 		  uint32_t modifiers)
@@ -741,7 +554,7 @@ handle_keybinding(struct ox_server *server, uint32_t keycode, const xkb_keysym_t
 	}
 
 	if ((modifiers & WLR_MODIFIER_LOGO) != 0) {
-		return handle_logo_keybinding(server, keycode, modifiers);
+		return keybind_handle(server, keycode, modifiers);
 	}
 
 	/* Tab (with or without Alt/Super) is deliberately NOT a window-switch

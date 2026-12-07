@@ -29,6 +29,7 @@
 #include "tile.h"
 #include "seat.h"
 #include "server.h"
+#include "session.h"
 #include "util.h"
 #include "view.h"
 
@@ -288,7 +289,7 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 	/* Active workspace (1-based) and total count: the shell bar draws a
 	 * full 1..N strip, including empty workspaces, so it needs both. */
 	buf_printf(b, ",\"workspace\":%d,\"workspace_count\":%d",
-		   server->workspace + 1, OX_WORKSPACES);
+		   server->workspace + 1, server->settings.workspaces);
 	buf_puts(b, ",\"windows\":[");
 
 	bool first = true;
@@ -561,7 +562,7 @@ handle_command(struct ipc_client *client, char *line)
 			ok = true;
 		} else if (strcmp(action, "reload") == 0) {
 			/* Live reload: сохранить сессию и exec себя заново. */
-			tile_reload(server);
+			session_reload(server);
 			ok = true;
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);

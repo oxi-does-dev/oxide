@@ -48,9 +48,9 @@ find_qml(void)
  * lock and refuses a second instance, so a manual `rocksy reload` and a
  * builtin respawn never produce two shells on one display. */
 static const char *
-shell_command(void)
+shell_command(struct ox_server *server)
 {
-	const char *env = getenv("OXIDE_SHELL");
+	const char *env = server->settings.shell_command;
 	if (env != NULL && env[0] != '\0') {
 		/* Override: `off`/`none`/`0`/`no`/`disabled` removes the shell,
 		 * anything else runs with sh -c. */
@@ -95,7 +95,7 @@ shell_command(void)
 static void
 shell_launch(struct ox_server *server)
 {
-	const char *cmd = shell_command();
+	const char *cmd = shell_command(server);
 	if (cmd == NULL) {
 		return;
 	}

@@ -64,12 +64,14 @@
 
 #include "idle_inhibit_v1.h"
 #include "ipc.h"
+#include "keybind.h"
 #include "layer.h"
 #include "tile.h"
 #include "output.h"
 #include "rocksy.h"
 #include "seat.h"
 #include "server.h"
+#include "session.h"
 #include "suspend.h"
 #include "view.h"
 #include "xdg_shell.h"
@@ -88,7 +90,7 @@ server_terminate(struct ox_server *server)
 	/* Persist the session on every clean shutdown, even when only
 	 * suspended stand-ins are left: the file must not keep resurrecting
 	 * windows the user already closed in this run. */
-	tile_session_save(server);
+	session_save(server);
 
 	wl_display_terminate(server->wl_display);
 }
@@ -298,8 +300,6 @@ usage(FILE *file, const char *oxide)
 static bool
 parse_args(struct ox_server *server, int argc, char *argv[])
 {
-	server->enable_xwayland = true;
-
 	int c;
 	while ((c = getopt(argc, argv, "a:A:dDhm:svx")) != -1) {
 		switch (c) {
@@ -391,19 +391,9 @@ spawn_detached(const char *command)
 /* Run ~/.config/oxide/autostart (one sh -c command per line).  Runs after
  * WAYLAND_DISPLAY and the IPC socket exist, so the shell finds us. */
 static void
-run_autostart(void)
+run_autostart(struct ox_server *server)
 {
-	const char *config_home = getenv("XDG_CONFIG_HOME");
-	const char *home = getenv("HOME");
-	char path[PATH_MAX];
-
-	if (config_home != NULL && config_home[0] != '\0') {
-		snprintf(path, sizeof path, "%s/oxide/autostart", config_home);
-	} else if (home != NULL && home[0] != '\0') {
-		snprintf(path, sizeof path, "%s/.config/oxide/autostart", home);
-	} else {
-		return;
-	}
+	const char *path = server->settings.autostart_path;
 
 	FILE *file = fopen(path, "r");
 	if (file == NULL) {
@@ -467,6 +457,13 @@ main(int argc, char *argv[])
 	 * Xwayland) must not leak into a reload of a TTY session. */
 	server.started_nested = getenv("WAYLAND_DISPLAY") != NULL || getenv("WAYLAND_SOCKET") != NULL;
 
+	/* All tunables in one place: defaults, then ~/.config/oxide/config,
+	 * then OXIDE_* environment overrides.  Command-line flags still win
+	 * (parse_args runs afterwards). */
+	settings_defaults(&server.settings);
+	settings_load(&server.settings);
+	server.enable_xwayland = server.settings.xwayland;
+
 #ifdef DEBUG
 	server.log_level = WLR_DEBUG;
 #endif
@@ -488,12 +485,13 @@ main(int argc, char *argv[])
 	 * behind (bind'd but nobody listens — the process exec'd away).
 	 * Free them before wl_display_add_socket_auto tries wayland-0. */
 	if (getenv("OXIDE_RESTORE") != NULL) {
-		const char *runtime = getenv("XDG_RUNTIME_DIR");
-		if (runtime != NULL) {
+		const char *runtime = server.settings.runtime_dir;
+		if (runtime[0] != '\0') {
 			char path[512];
 			struct sockaddr_un addr = {.sun_family = AF_UNIX};
 			for (int n = 0; n <= 32; n++) {
-				snprintf(path, sizeof(path), "%s/wayland-%d", runtime, n);
+				snprintf(path, sizeof(path), "%.*s/wayland-%d",
+					 (int) (sizeof(path) - 16), runtime, n);
 				struct stat st;
 				if (stat(path, &st) != 0) {
 					continue;
@@ -516,7 +514,7 @@ main(int argc, char *argv[])
 	}
 
 	/* Wayland requires XDG_RUNTIME_DIR to be set. */
-	if (!getenv("XDG_RUNTIME_DIR")) {
+	if (server.settings.runtime_dir[0] == '\0') {
 		wlr_log(WLR_ERROR, "XDG_RUNTIME_DIR is not set in the environment");
 		return 1;
 	}
@@ -612,6 +610,7 @@ main(int argc, char *argv[])
 
 	/* The master-stack tiler owns the window scene tree. */
 	tile_init(&server);
+	keybind_init(&server);
 
 	if (!layer_init(&server)) {
 		ret = 1;
@@ -902,15 +901,15 @@ main(int argc, char *argv[])
 	 * respawned when it dies, killed on shutdown. */
 	rocksy_startup(&server);
 
-	run_autostart();
+	run_autostart(&server);
 
 	/* The saved session is read on every start.  A live reload brings
 	 * the apps back immediately; a normal start (after logout or a
 	 * reboot) shows clickable stand-ins instead, so the desktop is not
 	 * flooded with every app the user had open last time. */
-	tile_restore_load(&server);
+	session_load(&server);
 	if (getenv("OXIDE_RESTORE") != NULL) {
-		tile_restore_spawn_all(&server);
+		session_spawn_all(&server);
 	} else {
 		suspend_build_all(&server);
 		tile_arrange(&server);
@@ -973,6 +972,7 @@ end:
 	layer_destroy(&server);
 	ipc_destroy(&server);
 	tile_destroy(&server);
+	keybind_destroy(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here
 	   with a proper wl_display. */

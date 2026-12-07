@@ -42,13 +42,8 @@ void tile_place_view(struct ox_view *view);
  * карте: вызывается из commit-путей xdg/xwayland. */
 void tile_float_adopt_natural(struct ox_view *view);
 
-/* Session: saving, restoring and live reload. */
-void tile_session_save(struct ox_server *server);
-void tile_restore_load(struct ox_server *server);
-void tile_restore_spawn(const char *app_id);
-void tile_restore_spawn_all(struct ox_server *server);
-bool tile_restore_consume(struct ox_view *view);
-void tile_reload(struct ox_server *server);
+/* Remove a view from the tiled list (NULL-safe). */
+void tile_unlink(struct ox_view *view);
 
 /* Recompute the layout and broadcast the state. */
 void tile_arrange(struct ox_server *server);

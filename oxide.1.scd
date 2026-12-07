@@ -81,10 +81,11 @@ oxide msg action quit
 ```
 
 In *state*, *workspace* is the active workspace (1-based) and
-*workspace_count* is the total number of workspaces (9). Each window
-reports its workspace as *frame* (1-based) and the number of windows on
-that workspace as *frame_size*; *slot* is always *null* and *mode* is
-*tile*. *position* and *size* are included for the shell's drawing overlay.
+*workspace_count* is the total number of workspaces (the *workspaces*
+setting, 9 by default). Each window reports its workspace as *frame*
+(1-based) and the number of windows on that workspace as *frame_size*;
+*slot* is always *null* and *mode* is *tile*. *position* and *size* are
+included for the shell's drawing overlay.
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with
 both compositors.
@@ -121,6 +122,46 @@ both compositors.
 *-v*
 	Show the version number and exit.
 
+*-x*
+	Disable XWayland.
+
+# CONFIGURATION
+
+Oxide reads *$XDG_CONFIG_HOME/oxide/config* (default
+*~/.config/oxide/config*), then applies the *OXIDE_* environment
+overrides.
+The file uses *key = value* lines and *#* comments; *[keys]* starts the
+key-binding section:
+
+```
+workspaces = 9
+gap = 10
+border = 2
+master_ratio = 0.6
+anim_ms = 170
+terminal = kitty
+terminal_alt = alacritty
+
+[keys]
+super+p = spawn wofi --show drun
+super+alt+1 = move-workspace 1
+super+bracketleft = workspace-prev
+```
+
+A chord is a combination of *super*, *alt*, *ctrl* and *shift* plus a key
+name (*a*..*z*, *0*..*9*, *Return*, *space*, *Left*, *F1*..*F12*,
+*minus*, *bracketleft*, ...), or a raw evdev code such as *key:25*.
+Bindings match physical keycodes, so they work in every layout. The last
+binding for a chord wins; *none* removes it.
+
+Supported actions: *spawn* <command>, *signal* <name>, *terminal*,
+*terminal-alt*, *lock*, *close*, *quit*, *workspace* <N>,
+*move-workspace* <N>, *workspace-prev*, *workspace-next*,
+*move-workspace-prev*, *move-workspace-next*, *float*, *fullscreen*,
+*zoom*, *tile*, *cycle-prev*, *cycle-next*, *swap-prev*, *swap-next*,
+*reload*, *resize-master* <percent>, *wallpaper*, *launcher*, *clipboard*,
+*ai*, *dash*, *screenshot*, *record*, *draw-clear* and *draw-color*.
+
 # ENVIRONMENT
 
 _DISPLAY_
@@ -133,8 +174,29 @@ _WAYLAND_DISPLAY_
 _OXIDE_SOCKET_
 	Overrides the IPC socket path.
 
+_OXIDE_CONFIG_
+	Read an alternative configuration file instead of
+	*$XDG_CONFIG_HOME/oxide/config*.
+
+_OXIDE_WORKSPACES_
+	Number of workspaces, 1..32 (default: 9). The *Super+1*..*Super+9*
+	digits bind the first nine.
+
+_OXIDE_XWAYLAND_
+	Set to *0*, *false* or *off* to disable XWayland.
+
 _OXIDE_TERMINAL_
 	Terminal spawned by *Super+Return* (default: *kitty*).
+
+_OXIDE_TERMINAL_ALT_
+	Terminal spawned by *Super+Shift+T* (default: *alacritty*).
+
+_OXIDE_LOCK_
+	Fallback lock command when the integrated shell is not running
+	(default: *swaylock -f -c 0a0f0f --grace-sec 2 -K*).
+
+_OXIDE_VOLUME_UP_, _OXIDE_VOLUME_DOWN_, _OXIDE_VOLUME_MUTE_
+	Commands run by the media keys (default: *wpctl*).
 
 _OXIDE_MASTER_RATIO_
 	Master column width as a fraction of the usable area, between 0.15 and
@@ -164,8 +226,13 @@ _OXIDE_SHELL_
 	precedence and disables the integrated spawn.
 
 _XDG_CONFIG_HOME_
-	Directory containing the *oxide/autostart* file, read once after the
-	compositor and its IPC socket are up. One shell command per line.
+	Directory containing the *oxide/config* and *oxide/autostart* files.
+	The autostart file is read once after the compositor and its IPC
+	socket are up; one shell command per line.
+
+_XDG_STATE_HOME_
+	Directory for the durable *oxide/session.tsv* session file (default:
+	*~/.local/state*).
 
 _XCURSOR_PATH_
 	Directory where cursors are located.

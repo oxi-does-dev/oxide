@@ -32,6 +32,7 @@
 #include <wlr/util/log.h>
 
 #include "server.h"
+#include "session.h"
 #include "suspend.h"
 #include "tile.h"
 
@@ -415,7 +416,7 @@ launch_entry(struct ox_server *server, int index)
 	}
 	entry->launching = true;
 	suspend_remove(server, index);
-	tile_restore_spawn(entry->app_id);
+	session_spawn(server, entry->app_id);
 }
 
 bool

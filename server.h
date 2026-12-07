@@ -2,6 +2,7 @@
 #define OX_SERVER_H
 
 #include "config.h"
+#include "settings.h"
 
 #include <ctype.h>
 #include <wayland-server-core.h>
@@ -9,8 +10,9 @@
 #include <wlr/util/box.h>
 #include <wlr/types/wlr_drm_lease_v1.h>
 
-/* The simple model has a fixed number of workspaces, one per Super+1..9. */
-#define OX_WORKSPACES 9
+/* Runtime settings and workspace count live in settings.h: the tiler sizes
+ * its per-workspace focus table for the maximum and honours the configured
+ * count from |settings.workspaces|. */
 
 /* One window of the saved session (see tile.c and suspend.c).  On a
  * normal start it is drawn as a clickable stand-in; after a live reload
@@ -55,6 +57,10 @@ struct ox_server {
 	struct wl_display *wl_display;
 	struct wl_list views; // ox_view::link
 
+	/* Every tunable (config file + OXIDE_* overrides), loaded once in
+	 * main().  Subsystems read it instead of calling getenv(). */
+	struct ox_settings settings;
+
 	/* Saved session (see tile.c): loaded on every start and either shown
 	 * as stand-ins or respawned after a live reload. */
 	struct ox_restore_entry *restore;
@@ -96,8 +102,10 @@ struct ox_server {
 	bool suspend_animating;
 	struct ox_view *focused;
 	struct wl_list tiles; // ox_view::tile_link, master first
-	/* Last focused window per workspace, restored on Super+1..9. */
-	struct ox_view *ws_focus[OX_WORKSPACES];
+	/* Last focused window per workspace, restored on Super+1..9.  Sized
+	 * for the maximum; only the first settings.workspaces entries are
+	 * meaningful. */
+	struct ox_view *ws_focus[OX_WORKSPACES_MAX];
 	int workspace;         /* current workspace, 0-based */
 	double master_ratio;   /* master column width, 0.15 .. 0.85 */
 	struct wlr_box usable_box;
