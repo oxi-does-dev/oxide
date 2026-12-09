@@ -111,6 +111,7 @@ struct ox_server {
 	struct wlr_box usable_box;
 	/* Accumulator for Super+scroll workspace switching (see seat.c). */
 	double axis_accum;
+	uint32_t axis_time; /* time_msec of the last axis event */
 
 	/* Workspace switch slide animation (see tile.c).  While it runs,
 	 * the outgoing workspace slides out and the incoming one slides in;

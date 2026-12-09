@@ -989,9 +989,24 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	 * «сами» перескакивали. */
 
 	if (rotate) {
+		/* A wheel gesture is not a bare Super tap: releasing Super after
+		 * switching workspaces must not open the launcher. */
+		seat->logo_tap = false;
+
+		/* A pause ends the gesture: drop the leftover fraction so the
+		 * first notch always acts and never completes an old one. */
+		if (event->time_msec - server->axis_time > 250) {
+			server->axis_accum = 0.0;
+		}
+		server->axis_time = event->time_msec;
+
+		/* At most one action per event, and no leftover after it: a
+		 * standard wheel notch (15) with a 12 threshold used to leave 3
+		 * behind, so every fourth notch switched twice and the first
+		 * notch after a pause did nothing. */
 		server->axis_accum += event->delta;
-		while (server->axis_accum >= threshold) {
-			server->axis_accum -= threshold;
+		if (server->axis_accum >= threshold) {
+			server->axis_accum = 0.0;
 			if (horizontal) {
 				tile_cycle(server, 1);
 			} else if (move) {
@@ -999,9 +1014,8 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 			} else {
 				tile_set_workspace(server, server->workspace + 1);
 			}
-		}
-		while (server->axis_accum <= -threshold) {
-			server->axis_accum += threshold;
+		} else if (server->axis_accum <= -threshold) {
+			server->axis_accum = 0.0;
 			if (horizontal) {
 				tile_cycle(server, -1);
 			} else if (move) {
@@ -1009,9 +1023,6 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 			} else {
 				tile_set_workspace(server, server->workspace - 1);
 			}
-		}
-		if (fabs(server->axis_accum) > 4.0 * threshold) {
-			server->axis_accum = 0.0;
 		}
 		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 		return;
