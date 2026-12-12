@@ -55,6 +55,7 @@ enum ox_action {
 	OX_ACT_WALLPAPER,
 	OX_ACT_LAUNCHER,
 	OX_ACT_CLIPBOARD,
+	OX_ACT_EMOJI,
 	OX_ACT_AI,
 	OX_ACT_DASH,
 	OX_ACT_SCREENSHOT,
@@ -159,6 +160,7 @@ static const struct {
 	{"wallpaper", OX_ACT_WALLPAPER},
 	{"launcher", OX_ACT_LAUNCHER},
 	{"clipboard", OX_ACT_CLIPBOARD},
+	{"emoji", OX_ACT_EMOJI},
 	{"ai", OX_ACT_AI},
 	{"dash", OX_ACT_DASH},
 	{"screenshot", OX_ACT_SCREENSHOT},
@@ -184,6 +186,7 @@ static const char *const DEFAULT_BINDINGS[] = {
 	"super+d = launcher",
 	"super+shift+d = launcher",
 	"super+v = clipboard",
+	"super+period = emoji",
 	"super+shift+v = spawn $HOME/.local/bin/vox-capture --wtype",
 	"super+a = ai",
 	"super+f = fullscreen",
@@ -613,6 +616,9 @@ execute(struct ox_server *server, const struct ox_binding *binding)
 		break;
 	case OX_ACT_CLIPBOARD:
 		ox_signal("clipboard");
+		break;
+	case OX_ACT_EMOJI:
+		ox_signal("emoji");
 		break;
 	case OX_ACT_AI:
 		ox_signal("ai");

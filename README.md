@@ -125,7 +125,7 @@ super+bracketright = workspace-next
 `workspace-prev|next`, `move-workspace-prev|next`, `float`, `fullscreen`,
 `zoom`, `tile`, `cycle-prev|next`, `swap-prev|next`, `reload`,
 `resize-master -N|+N` (проценты), `wallpaper`, `launcher`, `clipboard`,
-`ai`, `dash`, `screenshot`, `record`, `draw-clear`, `draw-color`.
+`emoji`, `ai`, `dash`, `screenshot`, `record`, `draw-clear`, `draw-color`.
 
 Переменные окружения: `OXIDE_WORKSPACES`, `OXIDE_GAP`, `OXIDE_BORDER`,
 `OXIDE_MASTER_RATIO`, `OXIDE_ANIM_MS`, `OXIDE_XWAYLAND`,
