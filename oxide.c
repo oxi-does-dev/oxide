@@ -51,6 +51,7 @@
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -740,6 +741,16 @@ main(int argc, char *argv[])
 
 	if (!wlr_viewporter_create(server.wl_display)) {
 		wlr_log(WLR_ERROR, "Unable to create the viewporter interface");
+		ret = 1;
+		goto end;
+	}
+
+	/* Fractional scaling (wp_fractional_scale_manager_v1): with the
+	 * wlr_scene graph the manager alone is enough — outputs already
+	 * carry a scale from the monitor config, clients may now request
+	 * fractional scales instead of integer-only viewporter sizes. */
+	if (!wlr_fractional_scale_manager_v1_create(server.wl_display, 1)) {
+		wlr_log(WLR_ERROR, "Unable to create the fractional scale manager");
 		ret = 1;
 		goto end;
 	}
