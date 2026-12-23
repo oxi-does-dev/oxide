@@ -352,6 +352,7 @@ view_init(struct ox_view *view, struct ox_server *server, enum ox_view_type type
 	view->border = NULL;
 	view->floating = false;
 	view->fullscreen = false;
+	view->maximized = false;
 	view->on_stage = false;
 	view->float_adopt = false;
 }

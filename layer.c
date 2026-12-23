@@ -302,7 +302,8 @@ handle_new_layer_surface(struct wl_listener *listener, void *data)
 }
 
 struct ox_layer_surface *
-layer_surface_at(struct ox_server *server, double lx, double ly, struct wlr_surface **surface, double *sx, double *sy)
+layer_surface_at(struct ox_server *server, double lx, double ly, struct wlr_surface **surface, double *sx, double *sy,
+		 struct wlr_scene_node **scene_node)
 {
 	struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
 	if (node == NULL || node->type != WLR_SCENE_NODE_BUFFER) {
@@ -324,6 +325,9 @@ layer_surface_at(struct ox_server *server, double lx, double ly, struct wlr_surf
 		while (ancestor != NULL) {
 			if (ancestor == &ls->scene->tree->node) {
 				*surface = scene_surface->surface;
+				if (scene_node != NULL) {
+					*scene_node = node;
+				}
 				return ls;
 			}
 			ancestor = ancestor->parent != NULL ? &ancestor->parent->node : NULL;

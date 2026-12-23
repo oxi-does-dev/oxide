@@ -35,6 +35,7 @@ bool layer_init(struct ox_server *server);
 void layer_destroy(struct ox_server *server);
 void layer_arrange(struct ox_server *server);
 struct ox_layer_surface *layer_surface_at(struct ox_server *server, double lx, double ly,
-					 struct wlr_surface **surface, double *sx, double *sy);
+					 struct wlr_surface **surface, double *sx, double *sy,
+					 struct wlr_scene_node **scene_node);
 
 #endif

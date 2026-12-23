@@ -1,0 +1,122 @@
+# Oxide example configuration — copy to ~/.config/oxide/config, edit to taste.
+#
+# Hyprland-flavoured: sections, $variables, `source = file` includes,
+# `monitor = ...`, `env = NAME, value`, `exec_once = cmd` and both bind
+# syntaxes (`chord = action` and Hypr's `bind = MODS, KEY, dispatcher, args`).
+# Everything here can also be changed live:
+#   oxide msg reload-config
+#   oxide msg getoption gaps_in
+#   oxide msg keyword gaps_in 20
+# The old flat keys (gap, border, anim_ms, accel_speed, ...) still work
+# at the top level; command-line flags (-a/-A/-m/-d/-D/-s/-x) win over
+# the file and survive a reload-config.
+
+$mainMod = SUPER
+
+[general]
+workspaces = 9
+gaps_in = 10
+gaps_out = 10
+# gap = 10                  # legacy: sets gaps_in + gaps_out together
+border_size = 2
+layout = master
+master_ratio = 0.6
+master_side = left          # left | right
+smart_gaps = false          # true: no gaps around a single window
+new_window_position = bottom  # bottom | top | master
+master_min_width = 160
+float_ratio = 0.6           # first-float size, fraction of the usable area
+float_max_ratio = 0.9
+float_min_width = 160
+float_min_height = 100
+divider_hit_width = 7
+
+[decoration]
+active_border_color = #88C0D0    # #RRGGBB[AA] or Hypr's 0xAARRGGBB
+inactive_border_color = #4C566A
+border_enabled = true
+
+[animations]
+enabled = true
+workspace_ms = 170          # 0 disables the slide
+# easing: linear | ease_out | ease_out_quad | ease_in_out
+workspace_easing = ease_out
+
+[input]
+# Keyboard (empty fields fall back to XKB_DEFAULT_* environment values,
+# which the ~/bin/oxide launcher sets to us,ru + caps_toggle).
+kb_layout = us,ru
+kb_variant =
+kb_options = grp:caps_toggle,caps:shift
+kb_model =
+kb_rules =
+kb_repeat_rate = 25
+kb_repeat_delay = 600
+numlock_by_default = false
+# Pointer
+accel_speed = -0.5          # -1 .. 1 (same as -a / OXIDE_ACCEL)
+accel_profile = adaptive    # adaptive | flat | default
+natural_scroll = true
+left_handed = false
+tap_to_click = true
+tap_drag = true
+tap_drag_lock = true
+dwt = true                  # disable while typing
+middle_emulation = false
+click_method = button_areas # none | button_areas | clickfinger
+scroll_method = two_finger  # none | two_finger | edge | on_button_down | circular
+scroll_button = 275         # for on_button_down scrolling
+tap_button_map = lrm        # lrm | lmr
+follow_mouse = 0            # 0 = click-to-focus (default), 1/2 = focus under cursor
+
+[misc]
+terminal = kitty
+terminal_alt = alacritty
+lock = swaylock -f -c 0a0f0f --grace-sec 2 -K
+volume_up = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+
+volume_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
+volume_mute = wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+# shell = off               # empty = built-in rocksy wrapper; off/none/0 disables
+xwayland = true
+allow_vt_switch = false     # the launcher passes -s
+server_decoration = true
+output_mode = extend        # extend | last
+log_level = info            # error | warn | info | debug
+restore_session = true
+cursor_theme = Bibata-Original-Ice
+cursor_size = 24
+cursor_name = left_ptr
+# Apps that open floating over the focused window, comma separated.
+float_apps = thunar,pcmanfm,dolphin,nautilus,nemo,caja,zenity,yad,kdialog,qpdfview,evince,xdg-desktop-portal-gtk
+float_transient = true      # dialogs float over their parent window
+divider_drag = true         # drag the master/stack divider with the mouse
+super_tap_launcher = true   # bare Super tap opens the launcher
+wheel_workspace = true      # Super+wheel switches workspaces
+
+# Monitors: name-or-*, resolution[@refresh] or preferred, position or auto,
+# scale, plus vrr/transform/mirror extras.  `disabled` turns an output off.
+monitor = *, preferred, auto, 1
+# monitor = HDMI-A-1, 1920x1080@60, 0x0, 1, vrr, 1
+# monitor = DP-1, disabled, auto, 1
+
+# Environment for children, and one-shot startup commands.
+env = EDITOR, nvim
+# exec_once = foot --server
+
+# Window rules (Hyprland syntax, POSIX-extended regexes).
+# Effects: float, tile, fullscreen, workspace N.  Criteria: class:, title:,
+# workspace:, floating:, fullscreen:.
+windowrule = float, class:^(thunar|pcmanfm)$
+windowrule = tile, title:^(Picture-in-Picture)$
+
+[keys]
+# Original syntax:
+# super+p = spawn wofi --show drun
+# Hyprland syntax (dispatcher args after the third comma):
+bind = $mainMod, P, exec, wofi --show drun
+bind = $mainMod SHIFT, T, exec, alacritty
+bind = $mainMod, Q, killactive
+# Built-in defaults (Super+Return/T terminal, Super+Q close, Super+Alt+R
+# full restart, Super+Ctrl+Alt+R reload-config, Super+Alt+-/= accel,
+# Super+1..9 workspaces, ...) apply unless overridden or unbound here:
+# super+q = none

@@ -20,7 +20,8 @@
  * Super+1..9 switches workspace, Super+Alt+1..9 moves the focused window
  * to one.  Super+Alt+Space detaches a window into floating mode (the only
  * state where windows may overlap), Super+C puts it back into the layout.
- * Super+F is true fullscreen above the panels.
+ * Super+F is true fullscreen above the panels; Super+Alt+F maximizes the
+ * window over the usable area (panels stay visible) and toggles back.
  *
  * Geometry follows Rocksy: Nord-coloured 2 px borders, sharp corners, a
  * 10 px gap and no client-side decorations.
@@ -28,6 +29,9 @@
 
 void tile_init(struct ox_server *server);
 void tile_destroy(struct ox_server *server);
+
+/* Re-read gap/border/colours/ratio/animation from settings (init + reload). */
+void tile_apply_settings(struct ox_server *server);
 
 /* Called when a view is mapped: joins the focused workspace, or floats. */
 void tile_view_mapped(struct ox_view *view);
@@ -71,6 +75,13 @@ void tile_toggle_floating(struct ox_server *server);
 
 /* Toggle true fullscreen (covers panels too) for the focused window. */
 void tile_toggle_fullscreen(struct ox_server *server);
+
+/* Maximize the view over the usable area (panels stay visible; this is
+ * not fullscreen).  Maximizing a fullscreen view first leaves fullscreen. */
+void tile_set_maximized(struct ox_view *view, bool maximized);
+
+/* Toggle maximize for the focused window. */
+void tile_toggle_maximized(struct ox_server *server);
 
 /* Put the focused window back into the master-stack layout. */
 void tile_tile_current(struct ox_server *server);

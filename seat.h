@@ -11,6 +11,7 @@
 #include "view.h"
 
 struct wlr_layer_surface_v1;
+struct wlr_scene_node;
 
 #define DEFAULT_XCURSOR "left_ptr"
 #define XCURSOR_SIZE 24
@@ -35,9 +36,6 @@ struct ox_seat {
 
 	/* Last known modifier state, for axis-driven window cycling. */
 	uint32_t modifiers;
-	/* A press on the master divider is swallowed, and so is its
-	 * release. */
-	bool swallow_button;
 	/* Bare Super tap opens the launcher (driftwm parity).  Any other key
 	 * or a pointer button cancels the tap. */
 	bool logo_held;
@@ -56,6 +54,27 @@ struct ox_seat {
 	double grab_x, grab_y;
 	struct wlr_box grab_box;
 	uint32_t grab_edges;
+
+	/* Physical pointer buttons currently held.  A swallowed button was
+	 * consumed by a compositor action (divider, Super+drag, suspended
+	 * card) or ignored during such a drag: its release must be swallowed
+	 * too.  Forwarded buttons pin pointer focus to the surface they were
+	 * pressed on (Wayland implicit grab) until every forwarded button is
+	 * released. */
+	struct ox_pointer_button {
+		uint32_t button;
+		bool down;
+		bool swallowed;
+	} pointer_buttons[WLR_POINTER_BUTTONS_CAP];
+	struct wlr_surface *pointer_grab_surface;
+	struct wlr_scene_node *pointer_grab_node;
+
+	/* Pointer focus last sent to the seat and its scene node (used to
+	 * translate motion into surface-local coordinates during an implicit
+	 * grab). */
+	struct wlr_surface *pointer_focus_surface;
+	struct wlr_scene_node *pointer_focus_node;
+	struct wl_listener pointer_focus_node_destroy;
 
 	int32_t touch_id;
 	double touch_lx;
@@ -88,6 +107,14 @@ struct ox_keyboard_group {
 	struct wl_listener modifiers;
 	struct wl_list link; // ox_seat::keyboard_groups
 	bool is_virtual;
+};
+
+struct ox_keyboard {
+	struct wl_list link; // seat::keyboards
+	struct ox_seat *seat;
+	struct wlr_keyboard *keyboard;
+
+	struct wl_listener destroy;
 };
 
 struct ox_pointer {
@@ -123,12 +150,25 @@ void seat_destroy(struct ox_seat *seat);
 struct ox_view *seat_get_focus(struct ox_seat *seat);
 void seat_set_focus(struct ox_seat *seat, struct ox_view *view);
 void seat_cancel_grab(struct ox_seat *seat, struct ox_view *view);
+void seat_pointer_clear_focus(struct ox_seat *seat);
 void seat_center_cursor(struct ox_seat *seat);
 void seat_focus_layer(struct ox_seat *seat, struct wlr_layer_surface_v1 *layer_surface);
 void seat_restore_view_focus(struct ox_seat *seat);
 bool seat_layout_name(struct ox_seat *seat, char *buf, size_t buflen);
 bool seat_switch_layout(struct ox_seat *seat, int direction);
 void seat_sync_layout(struct ox_seat *seat);
+
+/* Runtime pointer acceleration.  The profile is a libinput
+ * libinput_config_accel_profile value (the enum lives in libinput.h, which
+ * this header deliberately does not pull in). */
+bool seat_set_accel_speed(struct ox_seat *seat, double speed);
+bool seat_adjust_accel(struct ox_seat *seat, double delta);
+bool seat_set_accel_profile(struct ox_seat *seat, int profile);
+bool seat_set_accel_profile_name(struct ox_seat *seat, const char *name);
+const char *seat_accel_profile_name(struct ox_seat *seat);
+
+/* Re-apply every [input] setting to the live devices (config reload). */
+void seat_apply_input_settings(struct ox_seat *seat);
 
 void handle_request_set_shape(struct wl_listener *listener, void *data);
 void handle_new_pointer_constraint(struct wl_listener *listener, void *data);

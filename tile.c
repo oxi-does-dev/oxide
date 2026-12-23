@@ -12,6 +12,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,28 +42,81 @@
 #include "xdg_shell.h"
 
 /* Geometry and colours come from settings (config file + OXIDE_* env).
- * The defaults below are only a fallback for an unparsable colour. */
-static int tile_gap = 10;
+ * The defaults below are only a fallback for an unparsable colour.
+ * tile_gap_out is the space between the usable edge and the border;
+ * tile_gap_in is the space between two windows. */
+static int tile_gap_in = 10;
+static int tile_gap_out = 10;
 static int tile_border = 2;
 static float color_focus[4] = {0.533f, 0.753f, 0.816f, 1.0f};  /* #88C0D0 */
 static float color_normal[4] = {0.298f, 0.337f, 0.416f, 1.0f}; /* #4C566A */
 
+static bool
+all_hex(const char *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if (!isxdigit((unsigned char) s[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Accepts #RRGGBB, #RRGGBBAA, RRGGBB[AA] and Hyprland's 0xAARRGGBB. */
 static void
 parse_color(const char *value, float out[4])
 {
 	const char *s = (value != NULL && value[0] != '\0') ? value : "#FFFFFF";
-	if (*s == '#') {
-		s++;
+	bool alpha_first = false;
+	bool has_alpha = false;
+
+	if ((s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))) {
+		s += 2;
+		size_t len = strlen(s);
+		if (len == 8) {
+			alpha_first = true;
+			has_alpha = true;
+		} else if (len != 6) {
+			s = "FFFFFF";
+		}
+	} else {
+		if (*s == '#') {
+			s++;
+		}
+		size_t len = strlen(s);
+		if (len == 8) {
+			has_alpha = true;
+		} else if (len != 6) {
+			s = "FFFFFF";
+		}
 	}
-	char *end = NULL;
-	unsigned long rgb = strtoul(s, &end, 16);
-	if (end == s || *end != '\0') {
-		rgb = 0xffffff;
+	if (!all_hex(s, strlen(s))) {
+		s = "FFFFFF";
+		has_alpha = false;
+		alpha_first = false;
 	}
-	out[0] = (float) ((rgb >> 16) & 0xff) / 255.0f;
-	out[1] = (float) ((rgb >> 8) & 0xff) / 255.0f;
-	out[2] = (float) (rgb & 0xff) / 255.0f;
-	out[3] = 1.0f;
+
+	unsigned long v = strtoul(s, NULL, 16);
+	unsigned long r, g, b, a = 0xff;
+	if (alpha_first) {
+		a = (v >> 24) & 0xff;
+		r = (v >> 16) & 0xff;
+		g = (v >> 8) & 0xff;
+		b = v & 0xff;
+	} else if (has_alpha) {
+		r = (v >> 24) & 0xff;
+		g = (v >> 16) & 0xff;
+		b = (v >> 8) & 0xff;
+		a = v & 0xff;
+	} else {
+		r = (v >> 16) & 0xff;
+		g = (v >> 8) & 0xff;
+		b = v & 0xff;
+	}
+	out[0] = (float) r / 255.0f;
+	out[1] = (float) g / 255.0f;
+	out[2] = (float) b / 255.0f;
+	out[3] = (float) a / 255.0f;
 }
 
 bool
@@ -98,7 +152,8 @@ view_set_border(struct ox_view *view, int width, int height, bool focused, bool 
 		return;
 	}
 	wlr_scene_node_set_enabled(&view->border->node, visible);
-	if (!visible) {
+	if (!visible || tile_border <= 0) {
+		wlr_scene_node_set_enabled(&view->border->node, false);
 		return;
 	}
 	wlr_scene_rect_set_size(view->border, width + 2 * tile_border, height + 2 * tile_border);
@@ -139,7 +194,16 @@ anim_eased(struct ox_server *server)
 	if (t > 1.0) {
 		t = 1.0;
 	}
-	return 1.0 - pow(1.0 - t, 3.0);
+	switch (server->settings.workspace_easing) {
+	case OX_ANIM_EASING_LINEAR:
+		return t;
+	case OX_ANIM_EASING_OUT_QUAD:
+		return 1.0 - (1.0 - t) * (1.0 - t);
+	case OX_ANIM_EASING_IN_OUT:
+		return t < 0.5 ? 4.0 * t * t * t : 1.0 - pow(-2.0 * t + 2.0, 3.0) / 2.0;
+	default:
+		return 1.0 - pow(1.0 - t, 3.0);
+	}
 }
 
 static int
@@ -334,7 +398,8 @@ slot_box(struct ox_server *server, int index, int count, const struct wlr_box *u
 		return false;
 	}
 
-	const int inset = tile_gap + tile_border;
+	const int inset = (server->settings.smart_gaps && count == 1) ? 0 : tile_gap_out + tile_border;
+	const int gap_in = tile_gap_in;
 	const int x0 = usable->x + inset;
 	const int y0 = usable->y + inset;
 	const int width = usable->width - 2 * inset;
@@ -348,28 +413,30 @@ slot_box(struct ox_server *server, int index, int count, const struct wlr_box *u
 		return true;
 	}
 
-	int master_w = (int) lround((double) (width - tile_gap) * server->master_ratio);
-	int min_w = 160;
+	int master_w = (int) lround((double) (width - gap_in) * server->master_ratio);
+	int min_w = server->settings.master_min_width;
 	if (master_w < min_w) {
 		master_w = min_w;
 	}
-	if (master_w > width - tile_gap - min_w) {
-		master_w = width - tile_gap - min_w;
+	if (master_w > width - gap_in - min_w) {
+		master_w = width - gap_in - min_w;
 	}
 	if (master_w < 1) {
 		master_w = width / 2;
 	}
 
+	const bool master_right = strcmp(server->settings.master_side, "right") == 0;
 	if (index == 0) {
-		*out = (struct wlr_box){.x = x0, .y = y0, .width = master_w, .height = height};
+		int master_x = master_right ? x0 + (width - master_w) : x0;
+		*out = (struct wlr_box){.x = master_x, .y = y0, .width = master_w, .height = height};
 		return true;
 	}
 
-	const int stack_x = x0 + master_w + tile_gap;
-	const int stack_w = width - master_w - tile_gap;
+	const int stack_w = width - master_w - gap_in;
+	const int stack_x = master_right ? x0 : x0 + master_w + gap_in;
 	const int slots = count - 1;
-	const int slot_h = (height - tile_gap * (slots - 1)) / slots;
-	int y = y0 + (index - 1) * (slot_h + tile_gap);
+	const int slot_h = (height - gap_in * (slots - 1)) / slots;
+	int y = y0 + (index - 1) * (slot_h + gap_in);
 	int h = (index == count - 1) ? (y0 + height - y) : slot_h;
 	*out = (struct wlr_box){.x = stack_x, .y = y, .width = stack_w, .height = h};
 	return true;
@@ -396,6 +463,21 @@ workspace_has_fullscreen(struct ox_server *server, int workspace)
 	struct ox_view *view;
 	wl_list_for_each (view, &server->tiles, tile_link) {
 		if (view->workspace == workspace && view->on_stage && view->fullscreen) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Maximized views may float, so they are not all in the tile list:
+ * scan every view (managed ones only). */
+static bool
+workspace_has_maximized(struct ox_server *server, int workspace)
+{
+	struct ox_view *view;
+	wl_list_for_each (view, &server->views, link) {
+		if (view->workspace == workspace && view->on_stage && view_is_managed(view) &&
+		    view->maximized) {
 			return true;
 		}
 	}
@@ -460,7 +542,7 @@ focus_on(struct ox_server *server, int workspace)
 	server->focused = NULL;
 	server->ws_focus[workspace] = NULL;
 	wlr_seat_keyboard_clear_focus(server->seat->seat);
-	wlr_seat_pointer_clear_focus(server->seat->seat);
+	seat_pointer_clear_focus(server->seat);
 	tile_arrange(server);
 }
 
@@ -496,6 +578,14 @@ tile_arrange(struct ox_server *server)
 		}
 		if (view->fullscreen) {
 			apply_view(server, view, full, false, server->fullscreen_tree, false);
+		} else if (view->maximized) {
+			/* Whole usable area (panels stay visible), sized exactly
+			 * like a sole tiled window.  Stays on the window tree:
+			 * maximized is not fullscreen. */
+			struct wlr_box box;
+			if (slot_box(server, 0, 1, &usable, &box)) {
+				apply_view(server, view, box, true, server->window_tree, true);
+			}
 		} else if (view->floating) {
 			clamp_box(&view->float_box, &usable);
 			apply_view(server, view, view->float_box, false, server->float_tree, true);
@@ -514,6 +604,12 @@ tile_arrange(struct ox_server *server)
 			index++;
 			continue;
 		}
+		if (view->maximized) {
+			/* Placed over the usable area by the loop above; its slot
+			 * (index) is preserved for the unmaximize round-trip. */
+			index++;
+			continue;
+		}
 		if (slot_box(server, index, n, &usable, &box)) {
 			apply_view(server, view, box, true, server->window_tree, true);
 		}
@@ -528,7 +624,7 @@ tile_arrange(struct ox_server *server)
 		wlr_scene_node_raise_to_top(&view->scene_tree->node);
 	}
 	wl_list_for_each (view, &server->views, link) {
-		if (view->workspace == ws && view->on_stage && view->fullscreen) {
+		if (view->workspace == ws && view->on_stage && (view->fullscreen || view->maximized)) {
 			wlr_scene_node_raise_to_top(&view->scene_tree->node);
 		}
 	}
@@ -561,19 +657,241 @@ transient_parent(struct ox_server *server, struct ox_view *view)
 	return NULL;
 }
 
-static const char *const FLOAT_APPS[] = {
-	"thunar", "pcmanfm", "dolphin", "nautilus", "nemo", "caja",
-	"zenity", "yad", "kdialog", "qpdfview", "evince", "xdg-desktop-portal-gtk",
-};
+static char *
+rule_trim(char *s)
+{
+	while (*s == ' ' || *s == '\t') {
+		s++;
+	}
+	char *end = s + strlen(s);
+	while (end > s && (end[-1] == ' ' || end[-1] == '\t')) {
+		*--end = '\0';
+	}
+	return s;
+}
+
+static char *
+copy_trimmed_token(const char *start, size_t len)
+{
+	while (len > 0 && (*start == ' ' || *start == '\t')) {
+		start++;
+		len--;
+	}
+	while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+		len--;
+	}
+	char *copy = malloc(len + 1);
+	if (copy == NULL) {
+		return NULL;
+	}
+	memcpy(copy, start, len);
+	copy[len] = '\0';
+	return copy;
+}
 
 static bool
-should_float_app(const char *app_id)
+split_rule_tokens(const char *rule, char ***out_tokens, int *out_count)
 {
-	if (app_id == NULL) {
+	size_t cap = 8;
+	size_t count = 0;
+	char **tokens = calloc(cap, sizeof(*tokens));
+	if (tokens == NULL) {
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(FLOAT_APPS) / sizeof(FLOAT_APPS[0]); i++) {
-		if (strcasecmp(app_id, FLOAT_APPS[i]) == 0) {
+	const char *start = rule;
+	int depth = 0;
+	for (size_t i = 0;; i++) {
+		char c = rule[i];
+		if (c == '(') {
+			depth++;
+		} else if (c == ')' && depth > 0) {
+			depth--;
+		}
+		if ((c == ',' && depth == 0) || c == '\0') {
+			char *token = copy_trimmed_token(start, i - (size_t) (start - rule));
+			if (token == NULL) {
+				goto oom;
+			}
+			if (*token != '\0') {
+				if (count == cap) {
+					cap *= 2;
+					char **grown = realloc(tokens, cap * sizeof(*grown));
+					if (grown == NULL) {
+						free(token);
+						goto oom;
+					}
+					tokens = grown;
+				}
+				tokens[count++] = token;
+			} else {
+				free(token);
+			}
+			if (c == '\0') {
+				break;
+			}
+			start = rule + i + 1;
+		}
+	}
+	*out_tokens = tokens;
+	*out_count = (int) count;
+	return true;
+
+oom:
+	for (size_t i = 0; i < count; i++) {
+		free(tokens[i]);
+	}
+	free(tokens);
+	return false;
+}
+
+static void
+free_tokens(char **tokens, int count)
+{
+	for (int i = 0; i < count; i++) {
+		free(tokens[i]);
+	}
+	free(tokens);
+}
+
+static bool
+regex_match(const char *pattern, const char *subject)
+{
+	regex_t regex;
+	if (regcomp(&regex, pattern, REG_EXTENDED | REG_NOSUB) != 0) {
+		return strstr(subject, pattern) != NULL;
+	}
+	int rc = regexec(&regex, subject, 0, NULL, 0);
+	regfree(&regex);
+	return rc == 0;
+}
+
+struct ox_window_rule_effect {
+	bool has_float;
+	bool has_tile;
+	bool has_fullscreen;
+	bool has_workspace;
+	int workspace; /* 1-based */
+};
+
+/* One Hyprland windowrule/v2 line: effects first, then class:/title:/
+ * workspace:/floating: criteria with POSIX-extended regexes. */
+static bool
+rule_effect_for(struct ox_view *view, const char *rule, struct ox_window_rule_effect *effect)
+{
+	char **tokens = NULL;
+	int count = 0;
+	if (!split_rule_tokens(rule, &tokens, &count)) {
+		return false;
+	}
+	memset(effect, 0, sizeof(*effect));
+	char *app_id = view_get_app_id(view);
+	char *title = view_get_title(view);
+	bool matched = true;
+
+	for (int i = 0; i < count; i++) {
+		char *token = tokens[i];
+		int workspace_num;
+		if (strncasecmp(token, "workspace ", 10) == 0 &&
+		    sscanf(token + 10, "%d", &workspace_num) == 1) {
+			effect->has_workspace = true;
+			effect->workspace = workspace_num;
+			continue;
+		}
+		if (strcasecmp(token, "float") == 0) {
+			effect->has_float = true;
+			continue;
+		}
+		if (strcasecmp(token, "tile") == 0) {
+			effect->has_tile = true;
+			continue;
+		}
+		if (strcasecmp(token, "fullscreen") == 0) {
+			effect->has_fullscreen = true;
+			continue;
+		}
+		/* Effects Oxide does not implement (opacity, size, pin, ...). */
+		if (strcasecmp(token, "immediate") == 0 || strcasecmp(token, "opacity") == 0 ||
+		    strcasecmp(token, "size") == 0 || strcasecmp(token, "pin") == 0 ||
+		    strcasecmp(token, "stayfocused") == 0 || strcasecmp(token, "nofocus") == 0 ||
+		    strcasecmp(token, "noanim") == 0 || strcasecmp(token, "animation") == 0 ||
+		    strcasecmp(token, "noborder") == 0 || strcasecmp(token, "bordercolor") == 0 ||
+		    strcasecmp(token, "rounding") == 0 || strcasecmp(token, "shadow") == 0 ||
+		    strcasecmp(token, "dimaround") == 0) {
+			continue;
+		}
+
+		char *colon = strchr(token, ':');
+		if (colon == NULL) {
+			continue;
+		}
+		*colon = '\0';
+		const char *key = rule_trim(token);
+		const char *pattern = rule_trim(colon + 1);
+		bool ok = false;
+		if (strcasecmp(key, "class") == 0 || strcasecmp(key, "app_id") == 0 ||
+		    strcasecmp(key, "appid") == 0 || strcasecmp(key, "initialclass") == 0) {
+			ok = regex_match(pattern, app_id != NULL ? app_id : "");
+		} else if (strcasecmp(key, "title") == 0 || strcasecmp(key, "initialtitle") == 0) {
+			ok = regex_match(pattern, title != NULL ? title : "");
+		} else if (strcasecmp(key, "workspace") == 0) {
+			char *end = NULL;
+			long n = strtol(pattern, &end, 10);
+			ok = end != pattern && *end == '\0' && n == view->workspace + 1;
+		} else if (strcasecmp(key, "floating") == 0) {
+			bool want = strcasecmp(pattern, "1") == 0 || strcasecmp(pattern, "true") == 0 ||
+				    strcasecmp(pattern, "yes") == 0 || strcasecmp(pattern, "on") == 0;
+			ok = want == view->floating;
+		} else if (strcasecmp(key, "fullscreen") == 0) {
+			bool want = strcasecmp(pattern, "1") == 0 || strcasecmp(pattern, "true") == 0 ||
+				    strcasecmp(pattern, "yes") == 0 || strcasecmp(pattern, "on") == 0;
+			ok = want == view->fullscreen;
+		}
+		if (!ok) {
+			matched = false;
+			break;
+		}
+	}
+
+	free(app_id);
+	free(title);
+	free_tokens(tokens, count);
+	return matched;
+}
+
+static bool
+find_window_rule(struct ox_server *server, struct ox_view *view, struct ox_window_rule_effect *effect)
+{
+	bool any = false;
+	memset(effect, 0, sizeof(*effect));
+	for (int i = 0; i < server->settings.window_rules_len; i++) {
+		struct ox_window_rule_effect one;
+		if (!rule_effect_for(view, server->settings.window_rules[i], &one)) {
+			continue;
+		}
+		any = true;
+		effect->has_float = effect->has_float || one.has_float;
+		effect->has_tile = effect->has_tile || one.has_tile;
+		effect->has_fullscreen = effect->has_fullscreen || one.has_fullscreen;
+		if (one.has_workspace) {
+			effect->has_workspace = true;
+			effect->workspace = one.workspace;
+		}
+	}
+	return any;
+}
+
+static bool
+should_float_app(struct ox_server *server, const char *app_id)
+{
+	if (app_id == NULL || app_id[0] == '\0' || server->settings.float_apps[0] == '\0') {
+		return false;
+	}
+	char list[OX_COMMAND_MAX];
+	snprintf(list, sizeof(list), "%s", server->settings.float_apps);
+	char *save = NULL;
+	for (char *token = strtok_r(list, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
+		char *name = rule_trim(token);
+		if (*name != '\0' && strcasecmp(app_id, name) == 0) {
 			return true;
 		}
 	}
@@ -598,6 +916,45 @@ insert_tile(struct ox_view *view)
 	wl_list_insert(view->server->tiles.prev, &view->tile_link);
 }
 
+/* New windows honour new_window_position; restored and un-floated windows
+ * keep the historical append-at-bottom behaviour via insert_tile(). */
+static void
+insert_tile_for_new(struct ox_view *view)
+{
+	struct ox_server *server = view->server;
+	const char *position = server->settings.new_window_position;
+	if (strcmp(position, "top") != 0 && strcmp(position, "master") != 0) {
+		insert_tile(view);
+		return;
+	}
+
+	struct ox_view *first = NULL;
+	struct ox_view *second = NULL;
+	struct ox_view *v;
+	wl_list_for_each (v, &server->tiles, tile_link) {
+		if (v->workspace != view->workspace || !v->on_stage || !view_is_managed(v)) {
+			continue;
+		}
+		if (first == NULL) {
+			first = v;
+		} else if (second == NULL) {
+			second = v;
+			break;
+		}
+	}
+
+	tile_unlink(view);
+	if (strcmp(position, "master") == 0 && first != NULL) {
+		wl_list_insert(first->tile_link.prev, &view->tile_link);
+	} else if (strcmp(position, "top") == 0 && first != NULL) {
+		/* Just below the master (after the first tile). */
+		wl_list_insert(&first->tile_link, &view->tile_link);
+		(void) second;
+	} else {
+		wl_list_insert(server->tiles.prev, &view->tile_link);
+	}
+}
+
 static void
 place_float_over(struct ox_view *view, struct ox_view *parent)
 {
@@ -610,11 +967,13 @@ place_float_over(struct ox_view *view, struct ox_view *parent)
 		view->impl->get_geometry(view, &w, &h);
 	}
 	bool adopt = (w <= 0 || h <= 0);
-	if (w <= 0 || w > usable.width * 9 / 10) {
-		w = usable.width / 2;
+	int max_w = (int) lround((double) usable.width * server->settings.float_max_ratio);
+	int max_h = (int) lround((double) usable.height * server->settings.float_max_ratio);
+	if (w <= 0 || w > max_w) {
+		w = (int) lround((double) usable.width * server->settings.float_ratio);
 	}
-	if (h <= 0 || h > usable.height * 9 / 10) {
-		h = usable.height / 2;
+	if (h <= 0 || h > max_h) {
+		h = (int) lround((double) usable.height * server->settings.float_ratio);
 	}
 
 	if (parent != NULL) {
@@ -656,10 +1015,49 @@ tile_view_mapped(struct ox_view *view)
 		return;
 	}
 
-	struct ox_view *parent = transient_parent(server, view);
+	struct ox_window_rule_effect rule;
+	bool ruled = find_window_rule(server, view, &rule);
+	if (ruled && rule.has_workspace && rule.workspace >= 1 &&
+	    rule.workspace <= server->settings.workspaces) {
+		view->workspace = rule.workspace - 1;
+	}
+	if (ruled && rule.has_tile && !rule.has_float) {
+		view->floating = false;
+		insert_tile_for_new(view);
+		tile_arrange(server);
+		if (rule.has_fullscreen) {
+			view_set_fullscreen(view, true);
+		}
+		return;
+	}
+	if (ruled && rule.has_float) {
+		struct ox_view *parent = server->settings.float_transient ? transient_parent(server, view) : NULL;
+		if (parent == NULL) {
+			parent = server->focused;
+		}
+		if (parent != NULL && !rule.has_workspace) {
+			view->workspace = parent->workspace;
+		} else if (parent != NULL && parent->workspace != view->workspace) {
+			parent = NULL;
+		}
+		place_float_over(view, parent);
+		if (rule.has_fullscreen) {
+			view_set_fullscreen(view, true);
+		}
+		return;
+	}
+	if (ruled && rule.has_fullscreen) {
+		view->floating = false;
+		insert_tile_for_new(view);
+		tile_arrange(server);
+		view_set_fullscreen(view, true);
+		return;
+	}
+
+	struct ox_view *parent = server->settings.float_transient ? transient_parent(server, view) : NULL;
 	if (parent == NULL) {
 		char *app_id = view_get_app_id(view);
-		if (should_float_app(app_id)) {
+		if (should_float_app(server, app_id)) {
 			parent = server->focused;
 		}
 		free(app_id);
@@ -671,7 +1069,7 @@ tile_view_mapped(struct ox_view *view)
 	}
 
 	view->floating = false;
-	insert_tile(view);
+	insert_tile_for_new(view);
 	tile_arrange(server);
 }
 
@@ -707,6 +1105,7 @@ tile_float_begin(struct ox_view *view, struct wlr_box box)
 	clamp_box(&box, &usable);
 
 	view->floating = true;
+	view->maximized = false; /* dragging a maximized window unmaximizes it */
 	view->float_box = box;
 	tile_unlink(view);
 	view_set_core(view, box.x, box.y, box.width, box.height, false);
@@ -850,6 +1249,7 @@ tile_resize_master(struct ox_server *server, double delta)
 	if (server->master_ratio > 0.85) {
 		server->master_ratio = 0.85;
 	}
+	server->settings.master_ratio = server->master_ratio;
 	tile_arrange(server);
 }
 
@@ -906,6 +1306,7 @@ tile_toggle_floating(struct ox_server *server)
 	if (view->fullscreen) {
 		view_set_fullscreen(view, false);
 	}
+	view->maximized = false;
 
 	if (view->floating) {
 		view->floating = false;
@@ -918,10 +1319,10 @@ tile_toggle_floating(struct ox_server *server)
 			/* Reuse the last floating box. */
 			box = view->float_box;
 		} else {
-			/* First float: 60% of the area, centred on the slot the
-			 * window occupied, so it does not cover everything. */
-			int w = usable.width * 3 / 5;
-			int h = usable.height * 3 / 5;
+			/* First float: float_ratio of the area, centred on the slot
+			 * the window occupied, so it does not cover everything. */
+			int w = (int) lround((double) usable.width * server->settings.float_ratio);
+			int h = (int) lround((double) usable.height * server->settings.float_ratio);
 			int cx = view->lx + (view->conf_w > 0 ? view->conf_w / 2 : usable.width / 2);
 			int cy = view->ly + (view->conf_h > 0 ? view->conf_h / 2 : usable.height / 2);
 			box = (struct wlr_box){.x = cx - w / 2, .y = cy - h / 2, .width = w, .height = h};
@@ -945,6 +1346,35 @@ tile_toggle_fullscreen(struct ox_server *server)
 }
 
 void
+tile_set_maximized(struct ox_view *view, bool maximized)
+{
+	if (view == NULL || !view_is_managed(view)) {
+		return;
+	}
+	/* Maximize is not fullscreen: asking to maximize a fullscreen
+	 * window (Super+Alt+F while Super+F is active) leaves fullscreen
+	 * and maximizes over the usable area instead. */
+	if (maximized && view->fullscreen) {
+		view_set_fullscreen(view, false);
+	}
+	if (view->maximized == maximized) {
+		return;
+	}
+	view->maximized = maximized;
+	tile_arrange(view->server);
+}
+
+void
+tile_toggle_maximized(struct ox_server *server)
+{
+	struct ox_view *view = server->focused;
+	if (view == NULL || !view_is_managed(view)) {
+		return;
+	}
+	tile_set_maximized(view, !view->maximized);
+}
+
+void
 tile_tile_current(struct ox_server *server)
 {
 	struct ox_view *view = server->focused;
@@ -954,6 +1384,7 @@ tile_tile_current(struct ox_server *server)
 	if (view->fullscreen) {
 		view_set_fullscreen(view, false);
 	}
+	view->maximized = false;
 	if (view->floating) {
 		view->floating = false;
 		view->float_adopt = false;
@@ -1002,13 +1433,14 @@ bool
 tile_divider_hit(struct ox_server *server, double x, double y)
 {
 	const int ws = server->workspace;
-	if (workspace_has_fullscreen(server, ws) || workspace_tiles(server, ws) < 2) {
+	if (!server->settings.divider_drag || workspace_has_fullscreen(server, ws) ||
+	    workspace_has_maximized(server, ws) || workspace_tiles(server, ws) < 2) {
 		return false;
 	}
 
 	struct wlr_box usable, full;
 	tile_geometry(server, &usable, &full);
-	const int inset = tile_gap + tile_border;
+	const int inset = tile_gap_out + tile_border;
 	const int x0 = usable.x + inset;
 	const int y0 = usable.y + inset;
 	const int width = usable.width - 2 * inset;
@@ -1017,9 +1449,15 @@ tile_divider_hit(struct ox_server *server, double x, double y)
 		return false;
 	}
 
-	int master_w = (int) lround((double) (width - tile_gap) * server->master_ratio);
-	const double divider = x0 + master_w + tile_gap / 2.0;
-	return fabs(x - divider) <= 7.0;
+	int master_w = (int) lround((double) (width - tile_gap_in) * server->master_ratio);
+	double divider;
+	if (strcmp(server->settings.master_side, "right") == 0) {
+		int stack_w = width - tile_gap_in - master_w;
+		divider = x0 + stack_w + tile_gap_in / 2.0;
+	} else {
+		divider = x0 + master_w + tile_gap_in / 2.0;
+	}
+	return fabs(x - divider) <= (double) server->settings.divider_hit_width;
 }
 
 void
@@ -1027,13 +1465,18 @@ tile_divider_set(struct ox_server *server, double x)
 {
 	struct wlr_box usable, full;
 	tile_geometry(server, &usable, &full);
-	const int inset = tile_gap + tile_border;
+	const int inset = tile_gap_out + tile_border;
 	const int x0 = usable.x + inset;
 	const int width = usable.width - 2 * inset;
-	if (width <= tile_gap) {
+	if (width <= tile_gap_in) {
 		return;
 	}
-	double ratio = (x - x0 - tile_gap / 2.0) / (double) (width - tile_gap);
+	double ratio;
+	if (strcmp(server->settings.master_side, "right") == 0) {
+		ratio = ((double) (x0 + width) - x - tile_gap_in / 2.0) / (double) (width - tile_gap_in);
+	} else {
+		ratio = (x - x0 - tile_gap_in / 2.0) / (double) (width - tile_gap_in);
+	}
 	if (ratio < 0.15) {
 		ratio = 0.15;
 	}
@@ -1041,6 +1484,7 @@ tile_divider_set(struct ox_server *server, double x)
 		ratio = 0.85;
 	}
 	server->master_ratio = ratio;
+	server->settings.master_ratio = ratio;
 	tile_arrange(server);
 }
 
@@ -1063,11 +1507,13 @@ tile_float_adopt_natural(struct ox_view *view)
 		return;
 	}
 	tile_geometry(server, &usable, &full);
-	if (w > usable.width * 9 / 10) {
-		w = usable.width * 9 / 10;
+	int max_w = (int) lround((double) usable.width * server->settings.float_max_ratio);
+	int max_h = (int) lround((double) usable.height * server->settings.float_max_ratio);
+	if (w > max_w) {
+		w = max_w;
 	}
-	if (h > usable.height * 9 / 10) {
-		h = usable.height * 9 / 10;
+	if (h > max_h) {
+		h = max_h;
 	}
 
 	struct ox_view *parent = transient_parent(server, view);
@@ -1096,15 +1542,29 @@ tile_view_commit(struct ox_view *view)
 /* ── Init / destroy ────────────────────────────────────────────────────── */
 
 void
-tile_init(struct ox_server *server)
+tile_apply_settings(struct ox_server *server)
 {
-	tile_gap = server->settings.gap;
-	tile_border = server->settings.border;
+	if (server->anim_active) {
+		anim_finish(server);
+	}
+	tile_gap_in = server->settings.gaps_in;
+	tile_gap_out = server->settings.gaps_out;
+	tile_border = server->settings.border_enabled ? server->settings.border_size : 0;
 	parse_color(server->settings.color_focus, color_focus);
 	parse_color(server->settings.color_normal, color_normal);
-
 	server->master_ratio = server->settings.master_ratio;
+	server->anim_ms = server->settings.animations_enabled ? server->settings.anim_ms : 0;
+	if (server->workspace < 0) {
+		server->workspace = 0;
+	}
+	if (server->workspace >= server->settings.workspaces) {
+		server->workspace = server->settings.workspaces - 1;
+	}
+}
 
+void
+tile_init(struct ox_server *server)
+{
 	wl_list_init(&server->tiles);
 	wl_list_init(&server->views);
 	server->focused = NULL;
@@ -1113,7 +1573,7 @@ tile_init(struct ox_server *server)
 	server->usable_box = (struct wlr_box){0};
 	server->anim_active = false;
 	server->anim_old_ws = -1;
-	server->anim_ms = server->settings.anim_ms;
+	tile_apply_settings(server);
 	server->anim_timer =
 		wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), anim_timer_cb, server);
 	for (int i = 0; i < OX_WORKSPACES_MAX; i++) {

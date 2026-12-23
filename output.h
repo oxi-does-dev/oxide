@@ -26,4 +26,7 @@ void handle_output_layout_change(struct wl_listener *listener, void *data);
 void handle_new_output(struct wl_listener *listener, void *data);
 void output_set_window_title(struct ox_output *output, const char *title);
 
+/* Apply [monitor]-style rules + the extend/last mode to live outputs. */
+void output_apply_settings(struct ox_server *server);
+
 #endif

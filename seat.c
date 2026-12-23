@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <xkbcommon/xkbcommon.h>
 #include <string.h>
 #include <wayland-server-core.h>
@@ -59,6 +60,8 @@
 #endif
 
 static void drag_icon_update_position(struct ox_drag_icon *drag_icon);
+static void process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
+				  double dy_unaccel);
 
 /* XDG toplevels may have nested surfaces, such as popup windows for context
  * menus or tooltips. This function tests if any of those are underneath the
@@ -72,13 +75,15 @@ static void drag_icon_update_position(struct ox_drag_icon *drag_icon);
  * nothing.
  */
 static struct ox_view *
-desktop_view_at(struct ox_server *server, double lx, double ly, struct wlr_surface **surface, double *sx, double *sy)
+desktop_view_at(struct ox_server *server, double lx, double ly, struct wlr_surface **surface, double *sx, double *sy,
+		struct wlr_scene_node **scene_node)
 {
 	struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
 	if (node == NULL || node->type != WLR_SCENE_NODE_BUFFER) {
 		return NULL;
 	}
 
+	struct wlr_scene_node *hit_node = node;
 	struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
 	struct wlr_scene_surface *scene_surface = wlr_scene_surface_try_from_buffer(scene_buffer);
 	if (!scene_surface) {
@@ -101,7 +106,139 @@ desktop_view_at(struct ox_server *server, double lx, double ly, struct wlr_surfa
 	if (node == NULL) {
 		return NULL;
 	}
+	if (scene_node != NULL) {
+		*scene_node = hit_node;
+	}
 	return node->data;
+}
+
+static bool
+pointer_client_buttons_held(struct ox_seat *seat)
+{
+	for (size_t i = 0; i < WLR_POINTER_BUTTONS_CAP; i++) {
+		if (seat->pointer_buttons[i].down && !seat->pointer_buttons[i].swallowed) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static struct ox_pointer_button *
+pointer_button_add(struct ox_seat *seat, uint32_t button)
+{
+	for (size_t i = 0; i < WLR_POINTER_BUTTONS_CAP; i++) {
+		if (!seat->pointer_buttons[i].down) {
+			seat->pointer_buttons[i] = (struct ox_pointer_button){
+				.button = button,
+				.down = true,
+				.swallowed = true,
+			};
+			return &seat->pointer_buttons[i];
+		}
+	}
+	wlr_log(WLR_ERROR, "oxide: too many pointer buttons held, ignoring button %" PRIu32, button);
+	return NULL;
+}
+
+static struct ox_pointer_button *
+pointer_button_find(struct ox_seat *seat, uint32_t button)
+{
+	for (size_t i = 0; i < WLR_POINTER_BUTTONS_CAP; i++) {
+		if (seat->pointer_buttons[i].down && seat->pointer_buttons[i].button == button) {
+			return &seat->pointer_buttons[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+pointer_focus_detach_node(struct ox_seat *seat)
+{
+	wl_list_remove(&seat->pointer_focus_node_destroy.link);
+	wl_list_init(&seat->pointer_focus_node_destroy.link);
+}
+
+static void
+handle_pointer_focus_node_destroy(struct wl_listener *listener, void *data)
+{
+	struct ox_seat *seat = wl_container_of(listener, seat, pointer_focus_node_destroy);
+
+	pointer_focus_detach_node(seat);
+	seat->pointer_focus_surface = NULL;
+	seat->pointer_focus_node = NULL;
+	seat->pointer_grab_surface = NULL;
+	seat->pointer_grab_node = NULL;
+
+	/* The scene node is gone (unmapped/destroyed view): drop any stale
+	 * pointer focus so the seat does not stay latched to it. */
+	if (seat->seat != NULL) {
+		wlr_seat_pointer_clear_focus(seat->seat);
+	}
+}
+
+/* Send pointer enter to |surface| and remember the scene node used to
+ * translate layout coordinates into surface-local ones for an implicit grab. */
+static void
+seat_pointer_enter(struct ox_seat *seat, struct wlr_surface *surface, struct wlr_scene_node *node, double sx,
+		   double sy)
+{
+	wlr_seat_pointer_notify_enter(seat->seat, surface, sx, sy);
+
+	if (seat->pointer_focus_surface == surface && seat->pointer_focus_node == node) {
+		return;
+	}
+
+	pointer_focus_detach_node(seat);
+	seat->pointer_focus_surface = surface;
+	seat->pointer_focus_node = node;
+	if (node != NULL) {
+		seat->pointer_focus_node_destroy.notify = handle_pointer_focus_node_destroy;
+		wl_signal_add(&node->events.destroy, &seat->pointer_focus_node_destroy);
+	}
+}
+
+static void
+seat_pointer_clear_focus_now(struct ox_seat *seat)
+{
+	pointer_focus_detach_node(seat);
+	seat->pointer_focus_surface = NULL;
+	seat->pointer_focus_node = NULL;
+	wlr_seat_pointer_clear_focus(seat->seat);
+}
+
+void
+seat_pointer_clear_focus(struct ox_seat *seat)
+{
+	if (seat == NULL || pointer_client_buttons_held(seat)) {
+		/* An implicit grab keeps pointer focus even if the layout
+		 * changes under the held button. */
+		return;
+	}
+	seat_pointer_clear_focus_now(seat);
+}
+
+static void
+seat_pointer_begin_implicit_grab(struct ox_seat *seat)
+{
+	struct wlr_surface *focused = seat->seat->pointer_state.focused_surface;
+
+	if (focused != NULL && focused == seat->pointer_focus_surface && seat->pointer_focus_node != NULL) {
+		seat->pointer_grab_surface = focused;
+		seat->pointer_grab_node = seat->pointer_focus_node;
+	} else {
+		/* Press landed on bare desktop/lock screen: no client owns the
+		 * grab, but keep pointer focus frozen until release so no
+		 * unrelated surface receives a stray release. */
+		seat->pointer_grab_surface = NULL;
+		seat->pointer_grab_node = NULL;
+	}
+}
+
+static void
+seat_pointer_end_implicit_grab(struct ox_seat *seat)
+{
+	seat->pointer_grab_surface = NULL;
+	seat->pointer_grab_node = NULL;
 }
 
 static void
@@ -113,7 +250,7 @@ press_cursor_button(struct ox_seat *seat, struct wlr_input_device *device, uint3
 	if (state == WLR_BUTTON_PRESSED) {
 		double sx, sy;
 		struct wlr_surface *surface;
-		struct ox_view *view = desktop_view_at(server, lx, ly, &surface, &sx, &sy);
+		struct ox_view *view = desktop_view_at(server, lx, ly, &surface, &sx, &sy, NULL);
 		struct ox_view *current = seat_get_focus(seat);
 		if (view == current) {
 			return;
@@ -147,7 +284,9 @@ update_capabilities(struct ox_seat *seat)
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) == 0) {
 		wlr_cursor_unset_image(seat->cursor);
 	} else {
-		wlr_cursor_set_xcursor(seat->cursor, seat->server->xcursor_manager, DEFAULT_XCURSOR);
+		wlr_cursor_set_xcursor(seat->cursor, seat->server->xcursor_manager,
+		seat->server->settings.cursor_name[0] != '\0' ? seat->server->settings.cursor_name
+							     : DEFAULT_XCURSOR);
 	}
 }
 
@@ -220,6 +359,177 @@ handle_pointer_destroy(struct wl_listener *listener, void *data)
 	update_capabilities(seat);
 }
 
+/* Apply the configured pointer settings to one device.  Virtual pointers
+ * and devices without libinput support are skipped; every knob is only
+ * applied when the config actually sets it (-1 = device default). */
+static void
+pointer_apply_settings(struct ox_seat *seat, struct wlr_pointer *wlr_pointer)
+{
+	struct ox_server *server = seat->server;
+	struct ox_settings *settings = &server->settings;
+
+	if (!wlr_input_device_is_libinput(&wlr_pointer->base)) {
+		return;
+	}
+	struct libinput_device *device = wlr_libinput_get_device_handle(&wlr_pointer->base);
+	if (device == NULL) {
+		return;
+	}
+
+	if (libinput_device_config_accel_is_available(device)) {
+		if (server->accel_speed_set) {
+			libinput_device_config_accel_set_speed(device, server->accel_speed);
+		}
+		if (server->accel_profile != LIBINPUT_CONFIG_ACCEL_PROFILE_NONE &&
+		    (libinput_device_config_accel_get_profiles(device) &
+		     (enum libinput_config_accel_profile) server->accel_profile)) {
+			libinput_device_config_accel_set_profile(device,
+				(enum libinput_config_accel_profile) server->accel_profile);
+		}
+	}
+	if (settings->input_natural_scroll >= 0 &&
+	    libinput_device_config_scroll_has_natural_scroll(device)) {
+		libinput_device_config_scroll_set_natural_scroll_enabled(device, settings->input_natural_scroll);
+	}
+	if (settings->input_left_handed >= 0 && libinput_device_config_left_handed_is_available(device)) {
+		libinput_device_config_left_handed_set(device, settings->input_left_handed);
+	}
+	if (libinput_device_config_tap_get_finger_count(device) > 0) {
+		if (settings->input_tap_to_click >= 0) {
+			libinput_device_config_tap_set_enabled(device,
+				(enum libinput_config_tap_state) settings->input_tap_to_click);
+		}
+		if (settings->input_tap_drag >= 0) {
+			libinput_device_config_tap_set_drag_enabled(device,
+				(enum libinput_config_drag_state) settings->input_tap_drag);
+		}
+		if (settings->input_tap_drag_lock >= 0) {
+			libinput_device_config_tap_set_drag_lock_enabled(device,
+				(enum libinput_config_drag_lock_state) settings->input_tap_drag_lock);
+		}
+		if (settings->input_tap_button_map >= 0) {
+			libinput_device_config_tap_set_button_map(device,
+				(enum libinput_config_tap_button_map) settings->input_tap_button_map);
+		}
+	}
+	if (settings->input_dwt >= 0 && libinput_device_config_dwt_is_available(device)) {
+		libinput_device_config_dwt_set_enabled(device,
+			(enum libinput_config_dwt_state) settings->input_dwt);
+	}
+	if (settings->input_middle_emulation >= 0 &&
+	    libinput_device_config_middle_emulation_is_available(device)) {
+		libinput_device_config_middle_emulation_set_enabled(device,
+			(enum libinput_config_middle_emulation_state) settings->input_middle_emulation);
+	}
+	if (settings->input_click_method >= 0) {
+		enum libinput_config_click_method method =
+			(enum libinput_config_click_method) settings->input_click_method;
+		enum libinput_config_click_method methods = libinput_device_config_click_get_methods(device);
+		if (method == LIBINPUT_CONFIG_CLICK_METHOD_NONE || (methods & method) != 0) {
+			libinput_device_config_click_set_method(device, method);
+		}
+	}
+	if (settings->input_clickfinger_button_map >= 0 &&
+	    settings->input_click_method == LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER) {
+		libinput_device_config_click_set_clickfinger_button_map(device,
+			(enum libinput_config_clickfinger_button_map) settings->input_clickfinger_button_map);
+	}
+	if (settings->input_scroll_method >= 0) {
+		enum libinput_config_scroll_method method =
+			(enum libinput_config_scroll_method) settings->input_scroll_method;
+		enum libinput_config_scroll_method methods = libinput_device_config_scroll_get_methods(device);
+		if (method == LIBINPUT_CONFIG_SCROLL_NO_SCROLL || (methods & method) != 0) {
+			libinput_device_config_scroll_set_method(device, method);
+		}
+	}
+	if (settings->input_scroll_button > 0 &&
+	    (libinput_device_config_scroll_get_methods(device) & LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN) != 0) {
+		libinput_device_config_scroll_set_button(device, (uint32_t) settings->input_scroll_button);
+	}
+}
+
+/* Runtime acceleration: the value is kept on the server so pointers
+ * plugged in later inherit it.  These are what the IPC and key bindings
+ * call, unlike the -a/-A command-line options which only run at startup. */
+bool
+seat_set_accel_speed(struct ox_seat *seat, double speed)
+{
+	/* Written this way so a NaN is rejected too. */
+	if (!(speed >= -1.0 && speed <= 1.0)) {
+		return false;
+	}
+
+	seat->server->accel_speed = speed;
+	seat->server->accel_speed_set = true;
+	seat->server->settings.accel_speed = speed;
+	seat->server->settings.accel_speed_set = true;
+	wlr_log(WLR_INFO, "oxide: pointer acceleration speed set to %.2f", speed);
+
+	struct ox_pointer *pointer;
+	wl_list_for_each (pointer, &seat->pointers, link) {
+		pointer_apply_settings(seat, pointer->pointer);
+	}
+	return true;
+}
+
+bool
+seat_adjust_accel(struct ox_seat *seat, double delta)
+{
+	double speed = seat->server->accel_speed + delta;
+	if (speed < -1.0) {
+		speed = -1.0;
+	} else if (speed > 1.0) {
+		speed = 1.0;
+	}
+	return seat_set_accel_speed(seat, speed);
+}
+
+bool
+seat_set_accel_profile(struct ox_seat *seat, int profile)
+{
+	if (profile != LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE &&
+			profile != LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT) {
+		return false;
+	}
+
+	seat->server->accel_profile = profile;
+	snprintf(seat->server->settings.accel_profile, sizeof(seat->server->settings.accel_profile), "%s",
+		 profile == LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT ? "flat" : "adaptive");
+	wlr_log(WLR_INFO, "oxide: pointer acceleration profile set to %s",
+		profile == LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT ? "flat" : "adaptive");
+
+	struct ox_pointer *pointer;
+	wl_list_for_each (pointer, &seat->pointers, link) {
+		pointer_apply_settings(seat, pointer->pointer);
+	}
+	return true;
+}
+
+bool
+seat_set_accel_profile_name(struct ox_seat *seat, const char *name)
+{
+	if (strcasecmp(name, "adaptive") == 0) {
+		return seat_set_accel_profile(seat, LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
+	}
+	if (strcasecmp(name, "flat") == 0) {
+		return seat_set_accel_profile(seat, LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT);
+	}
+	return false;
+}
+
+const char *
+seat_accel_profile_name(struct ox_seat *seat)
+{
+	switch (seat->server->accel_profile) {
+	case LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE:
+		return "adaptive";
+	case LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT:
+		return "flat";
+	default:
+		return "default";
+	}
+}
+
 static void
 handle_new_pointer(struct ox_seat *seat, struct wlr_pointer *wlr_pointer)
 {
@@ -233,25 +543,7 @@ handle_new_pointer(struct ox_seat *seat, struct wlr_pointer *wlr_pointer)
 	pointer->pointer = wlr_pointer;
 	wlr_cursor_attach_input_device(seat->cursor, &wlr_pointer->base);
 
-	/* Apply the pointer acceleration settings requested on the command
-	 * line, if the device supports libinput configuration. */
-	if (wlr_input_device_is_libinput(&wlr_pointer->base)) {
-		struct libinput_device *libinput_device =
-			wlr_libinput_get_device_handle(&wlr_pointer->base);
-		if (libinput_device != NULL &&
-				libinput_device_config_accel_is_available(libinput_device)) {
-			if (seat->server->accel_speed_set) {
-				libinput_device_config_accel_set_speed(libinput_device,
-					seat->server->accel_speed);
-			}
-			if (seat->server->accel_profile != LIBINPUT_CONFIG_ACCEL_PROFILE_NONE &&
-					(libinput_device_config_accel_get_profiles(libinput_device) &
-						(enum libinput_config_accel_profile) seat->server->accel_profile)) {
-				libinput_device_config_accel_set_profile(libinput_device,
-					(enum libinput_config_accel_profile) seat->server->accel_profile);
-			}
-		}
-	}
+	pointer_apply_settings(seat, wlr_pointer);
 
 	wl_list_insert(&seat->pointers, &pointer->link);
 	pointer->destroy.notify = handle_pointer_destroy;
@@ -306,9 +598,11 @@ seat_primary_keyboard(struct ox_seat *seat)
  * shell expects ("us").  XKB_DEFAULT_LAYOUT, when set, lists the codes in the
  * same order as the layouts in the keymap, so prefer it. */
 static void
-layout_short_name(const char *name, xkb_layout_index_t index, char *buf, size_t buflen)
+layout_short_name(struct ox_server *server, const char *name, xkb_layout_index_t index, char *buf, size_t buflen)
 {
-	const char *env = getenv("XKB_DEFAULT_LAYOUT");
+	const char *env = server != NULL && server->settings.kb_layout[0] != '\0'
+		? server->settings.kb_layout
+		: getenv("XKB_DEFAULT_LAYOUT");
 	if (env != NULL && env[0] != '\0') {
 		unsigned i = 0;
 		const char *start = env;
@@ -398,7 +692,7 @@ seat_layout_name(struct ox_seat *seat, char *buf, size_t buflen)
 		return false;
 	}
 
-	layout_short_name(name, layout, buf, buflen);
+	layout_short_name(seat->server, name, layout, buf, buflen);
 	wlr_log(WLR_DEBUG, "layout: index %u name '%s' short '%s'", layout, name, buf);
 	return true;
 }
@@ -625,7 +919,7 @@ handle_key_event(struct wlr_keyboard *keyboard, struct ox_seat *seat, void *data
 			bool tap = seat->logo_tap;
 			seat->logo_held = false;
 			seat->logo_tap = false;
-			if (tap) {
+			if (tap && seat->server->settings.super_tap_launcher) {
 				ox_signal("launcher");
 			}
 		}
@@ -658,6 +952,95 @@ handle_keyboard_group_modifiers(struct wl_listener *listener, void *data)
 {
 	struct ox_keyboard_group *group = wl_container_of(listener, group, modifiers);
 	handle_modifier_event(&group->wlr_group->keyboard, group->seat);
+}
+
+static struct xkb_keymap *
+keyboard_keymap_from_settings(struct ox_server *server)
+{
+	struct ox_settings *settings = &server->settings;
+	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (context == NULL) {
+		wlr_log(WLR_ERROR, "Unable to create XKB context");
+		return NULL;
+	}
+
+	struct xkb_keymap *keymap = NULL;
+	bool any_rules = settings->kb_layout[0] != '\0' || settings->kb_variant[0] != '\0' ||
+			 settings->kb_options[0] != '\0' || settings->kb_model[0] != '\0' ||
+			 settings->kb_rules[0] != '\0';
+	if (any_rules) {
+		struct xkb_rule_names rules = {
+			.rules = settings->kb_rules[0] != '\0' ? settings->kb_rules : NULL,
+			.model = settings->kb_model[0] != '\0' ? settings->kb_model : NULL,
+			.layout = settings->kb_layout[0] != '\0' ? settings->kb_layout : NULL,
+			.variant = settings->kb_variant[0] != '\0' ? settings->kb_variant : NULL,
+			.options = settings->kb_options[0] != '\0' ? settings->kb_options : NULL,
+		};
+		keymap = xkb_keymap_new_from_names(context, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	} else {
+		keymap = xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	}
+	xkb_context_unref(context);
+	if (keymap == NULL) {
+		wlr_log(WLR_ERROR, "Unable to configure keyboard from kb_layout='%s'", settings->kb_layout);
+	}
+	return keymap;
+}
+
+static void
+keyboard_apply_numlock(struct wlr_keyboard *keyboard, bool enable)
+{
+	if (keyboard == NULL || keyboard->keymap == NULL || keyboard->xkb_state == NULL) {
+		return;
+	}
+	xkb_mod_index_t index = xkb_keymap_mod_get_index(keyboard->keymap, XKB_MOD_NAME_NUM);
+	if (index == XKB_MOD_INVALID) {
+		return;
+	}
+	xkb_mod_mask_t mask = (xkb_mod_mask_t) (1u << index);
+	xkb_mod_mask_t depressed =
+		xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_DEPRESSED);
+	xkb_mod_mask_t latched = xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_LATCHED);
+	xkb_mod_mask_t locked = xkb_state_serialize_mods(keyboard->xkb_state, XKB_STATE_MODS_LOCKED);
+	xkb_layout_index_t layout =
+		xkb_state_serialize_layout(keyboard->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+	locked = enable ? (locked | mask) : (locked & ~mask);
+	xkb_state_update_mask(keyboard->xkb_state, depressed, latched, locked, 0, 0, layout);
+	keyboard->modifiers.locked = locked;
+}
+
+void
+seat_apply_input_settings(struct ox_seat *seat)
+{
+	if (seat == NULL) {
+		return;
+	}
+	struct ox_server *server = seat->server;
+	struct ox_settings *settings = &server->settings;
+
+	struct ox_pointer *pointer;
+	wl_list_for_each (pointer, &seat->pointers, link) {
+		pointer_apply_settings(seat, pointer->pointer);
+	}
+
+	struct ox_keyboard_group *group;
+	wl_list_for_each (group, &seat->keyboard_groups, link) {
+		struct xkb_keymap *keymap = keyboard_keymap_from_settings(server);
+		if (keymap != NULL) {
+			wlr_keyboard_set_keymap(&group->wlr_group->keyboard, keymap);
+			xkb_keymap_unref(keymap);
+		}
+		wlr_keyboard_set_repeat_info(&group->wlr_group->keyboard, settings->kb_repeat_rate,
+					     settings->kb_repeat_delay);
+		keyboard_apply_numlock(&group->wlr_group->keyboard, settings->numlock_by_default);
+	}
+
+	struct wlr_keyboard *primary = seat_primary_keyboard(seat);
+	if (primary != NULL) {
+		wlr_seat_set_keyboard(seat->seat, primary);
+		wlr_seat_keyboard_notify_modifiers(seat->seat, &primary->modifiers);
+	}
+	seat_sync_layout(seat);
 }
 
 static void
@@ -703,8 +1086,10 @@ ox_keyboard_group_add(struct wlr_keyboard *keyboard, struct ox_seat *seat, bool 
 			? xkb_keymap_num_layouts(ox_group->wlr_group->keyboard.keymap)
 			: 0);
 
-	wlr_keyboard_set_repeat_info(&ox_group->wlr_group->keyboard, keyboard->repeat_info.rate,
-				     keyboard->repeat_info.delay);
+	wlr_keyboard_set_repeat_info(&ox_group->wlr_group->keyboard, seat->server->settings.kb_repeat_rate,
+				     seat->server->settings.kb_repeat_delay);
+	keyboard_apply_numlock(&ox_group->wlr_group->keyboard,
+			       seat->server->settings.numlock_by_default);
 
 	wlr_log(WLR_DEBUG, "Created keyboard group");
 
@@ -735,35 +1120,87 @@ keyboard_group_destroy(struct ox_keyboard_group *keyboard_group)
 	free(keyboard_group);
 }
 
+/* A keyboard can vanish while a modifier is still depressed on it (a
+ * virtual keyboard exiting, a device being unplugged): wlroots groups
+ * keep the stale mask and no further modifiers event arrives to clear
+ * ours.  Recompute from the remaining source keyboards, or LOGO stays
+ * latched and every later click on a floating window starts a
+ * Super+drag instead of reaching the client. */
+static void
+handle_keyboard_destroy(struct wl_listener *listener, void *data)
+{
+	struct ox_keyboard *kb = wl_container_of(listener, kb, destroy);
+	struct ox_seat *seat = kb->seat;
+
+	wl_list_remove(&kb->link);
+	wl_list_remove(&kb->destroy.link);
+	free(kb);
+
+	uint32_t old = seat->modifiers;
+	uint32_t mods = 0;
+	struct ox_keyboard *it;
+	wl_list_for_each (it, &seat->keyboards, link) {
+		mods |= wlr_keyboard_get_modifiers(it->keyboard);
+	}
+	seat->modifiers = mods;
+	if ((mods & WLR_MODIFIER_LOGO) == 0) {
+		seat->logo_held = false;
+		seat->logo_tap = false;
+	}
+	if (((old ^ mods) & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT)) != 0) {
+		seat->server->axis_accum = 0.0;
+	}
+
+	struct wlr_keyboard *primary = seat_primary_keyboard(seat);
+	if (primary != NULL) {
+		wlr_seat_set_keyboard(seat->seat, primary);
+	}
+	if (wl_list_empty(&seat->keyboards)) {
+		struct wlr_keyboard_modifiers zeroed = {0};
+		wlr_seat_keyboard_notify_modifiers(seat->seat, &zeroed);
+	} else if (primary != NULL) {
+		wlr_seat_keyboard_notify_modifiers(seat->seat, &primary->modifiers);
+	}
+}
+
 static void
 handle_new_keyboard(struct ox_seat *seat, struct wlr_keyboard *keyboard, bool virtual)
 {
-	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	if (!context) {
-		wlr_log(WLR_ERROR, "Unable to create XKB context");
-		return;
-	}
-
-	struct xkb_keymap *keymap = xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	struct xkb_keymap *keymap = keyboard_keymap_from_settings(seat->server);
 	if (!keymap) {
 		wlr_log(WLR_ERROR, "Unable to configure keyboard: keymap does not exist");
-		xkb_context_unref(context);
 		return;
 	}
 
-	wlr_log(WLR_DEBUG, "new keyboard: XKB_DEFAULT_LAYOUT=%s layouts=%u",
-		getenv("XKB_DEFAULT_LAYOUT") != NULL ? getenv("XKB_DEFAULT_LAYOUT") : "(unset)",
+	wlr_log(WLR_DEBUG, "new keyboard: kb_layout='%s' layouts=%u",
+		seat->server->settings.kb_layout[0] != '\0' ? seat->server->settings.kb_layout
+							   : "(env/default)",
 		xkb_keymap_num_layouts(keymap));
 
 	wlr_keyboard_set_keymap(keyboard, keymap);
 
 	xkb_keymap_unref(keymap);
-	xkb_context_unref(context);
-	wlr_keyboard_set_repeat_info(keyboard, 25, 600);
+	wlr_keyboard_set_repeat_info(keyboard, seat->server->settings.kb_repeat_rate,
+				     seat->server->settings.kb_repeat_delay);
+	keyboard_apply_numlock(keyboard, seat->server->settings.numlock_by_default);
 
 	ox_keyboard_group_add(keyboard, seat, virtual);
 
 	wlr_seat_set_keyboard(seat->seat, keyboard);
+
+	/* Track the source keyboard so its destruction can recompute the
+	 * modifier state (see handle_keyboard_destroy).  Registered after
+	 * the group so wlroots removes it from the group first. */
+	struct ox_keyboard *kb = calloc(1, sizeof(struct ox_keyboard));
+	if (kb == NULL) {
+		wlr_log(WLR_ERROR, "Cannot allocate keyboard");
+	} else {
+		kb->seat = seat;
+		kb->keyboard = keyboard;
+		wl_list_insert(&seat->keyboards, &kb->link);
+		kb->destroy.notify = handle_keyboard_destroy;
+		wl_signal_add(&keyboard->base.events.destroy, &kb->destroy);
+	}
 }
 
 static void
@@ -881,7 +1318,7 @@ handle_touch_down(struct wl_listener *listener, void *data)
 
 	double sx, sy;
 	struct wlr_surface *surface;
-	struct ox_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
+	struct ox_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy, NULL);
 
 	uint32_t serial = 0;
 	if (view) {
@@ -932,7 +1369,7 @@ handle_touch_motion(struct wl_listener *listener, void *data)
 
 	double sx, sy;
 	struct wlr_surface *surface;
-	struct ox_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
+	struct ox_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy, NULL);
 
 	if (view) {
 		wlr_seat_touch_point_focus(seat->seat, surface, event->time_msec, event->touch_id, sx, sy);
@@ -981,12 +1418,18 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 	 * swipe keeps cycling the windows of the current workspace. */
 	double threshold = (event->source == WL_POINTER_AXIS_SOURCE_FINGER) ? 60.0 : 12.0;
 
-	bool rotate = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
+	bool logo_held = (seat->modifiers & WLR_MODIFIER_LOGO) != 0;
+	bool rotate = logo_held && server->settings.wheel_workspace;
 	bool move = rotate && (seat->modifiers & WLR_MODIFIER_ALT) != 0;
 	bool horizontal = event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
 	/* Без Super НЕ крутим: горизонтальный свайп двумя пальцами
 	 * срабатывал от случайных касаний у края тачпада — окна
 	 * «сами» перескакивали. */
+
+	if (logo_held) {
+		/* Any Super+scroll gesture cancels the bare-tap launcher. */
+		seat->logo_tap = false;
+	}
 
 	if (rotate) {
 		/* A wheel gesture is not a bare Super tap: releasing Super after
@@ -1035,22 +1478,19 @@ handle_cursor_axis(struct wl_listener *listener, void *data)
 
 /* ── Interactive move/resize and the master divider ─────────────────── */
 
-#define OX_GRAB_MIN_W 160
-#define OX_GRAB_MIN_H 100
-
-static void
+static bool
 seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 {
 	struct ox_server *server = seat->server;
 	if (view == NULL || view->scene_tree == NULL || !view_is_managed(view)) {
-		return;
+		return false;
 	}
 
 	/* Only floating windows can be moved or resized: a tiled window is
 	 * pinned to its master/stack slot.  The divider is dragged with a
 	 * bare left click instead. */
 	if (!view->floating) {
-		return;
+		return false;
 	}
 
 	if (view != server->focused) {
@@ -1086,6 +1526,7 @@ seat_begin_grab(struct ox_seat *seat, struct ox_view *view, uint32_t button)
 	}
 
 	tile_float_begin(view, box);
+	return true;
 }
 
 static void
@@ -1136,17 +1577,19 @@ seat_update_grab(struct ox_seat *seat)
 		} else if (seat->grab_edges & WLR_EDGE_BOTTOM) {
 			box.height += (int) lround(dy);
 		}
-		if (box.width < OX_GRAB_MIN_W) {
+		int min_w = seat->server->settings.float_min_width;
+		int min_h = seat->server->settings.float_min_height;
+		if (box.width < min_w) {
 			if (seat->grab_edges & WLR_EDGE_LEFT) {
-				box.x -= OX_GRAB_MIN_W - box.width;
+				box.x -= min_w - box.width;
 			}
-			box.width = OX_GRAB_MIN_W;
+			box.width = min_w;
 		}
-		if (box.height < OX_GRAB_MIN_H) {
+		if (box.height < min_h) {
 			if (seat->grab_edges & WLR_EDGE_TOP) {
-				box.y -= OX_GRAB_MIN_H - box.height;
+				box.y -= min_h - box.height;
 			}
-			box.height = OX_GRAB_MIN_H;
+			box.height = min_h;
 		}
 	} else {
 		return;
@@ -1204,46 +1647,68 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 
 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		seat->logo_tap = false;
-	}
 
-	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-		/* The master divider can be dragged with a bare left click. */
-		if (event->button == BTN_LEFT && seat->grab_mode == OX_GRAB_NONE &&
-		    tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
-			seat_begin_divider(seat);
-			seat->swallow_button = true;
+		struct ox_pointer_button *slot = pointer_button_add(seat, event->button);
+		if (slot == NULL) {
+			/* The slot array is only a safety net; a real mouse cannot
+			 * have 16 buttons held at once.  Drop the event rather than
+			 * leaking a release into a client. */
+			return;
+		}
+
+		if (seat->grab_mode != OX_GRAB_NONE) {
+			/* The compositor owns the pointer until the drag ends;
+			 * swallow this button's press and its matching release. */
+			return;
+		}
+
+		/* Wayland implicit grab: once a press went to a client, keep
+		 * routing all pointer events to that surface until every such
+		 * button is released.  In particular do not re-run hit-testing
+		 * or start another compositor drag here. */
+		if (pointer_client_buttons_held(seat)) {
+			slot->swallowed = false;
+			wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button,
+						       WL_POINTER_BUTTON_STATE_PRESSED);
 			wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 			return;
 		}
+
+		/* The master divider can be dragged with a bare left click. */
+		if (event->button == BTN_LEFT &&
+		    tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
+			seat_begin_divider(seat);
+			wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+			return;
+		}
+
 		/* Super+left drags a floating view around, Super+right resizes it. */
-		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 && seat->grab_mode == OX_GRAB_NONE &&
+		if ((seat->modifiers & WLR_MODIFIER_LOGO) != 0 &&
 		    (event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
 			double sx, sy;
 			struct wlr_surface *surface = NULL;
 			struct wlr_surface *layer_surface = NULL;
 			struct ox_layer_surface *layer =
-				layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
+				layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy,
+						 NULL);
 			struct ox_view *view = NULL;
 			if (layer == NULL) {
-				view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+				view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy,
+						       NULL);
 			}
 			if (view != NULL && view_is_managed(view) && view->floating) {
-				seat_begin_grab(seat, view, event->button);
-				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
-				return;
+				if (seat_begin_grab(seat, view, event->button)) {
+					wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+					return;
+				}
 			}
-		}
-
-		if (seat->grab_mode != OX_GRAB_NONE) {
-			/* Ignore other buttons while moving or resizing. */
-			return;
 		}
 
 		double sx, sy;
 		struct wlr_surface *surface = NULL;
 		struct wlr_surface *layer_surface = NULL;
 		struct ox_layer_surface *layer =
-			layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
+			layer_surface_at(server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy, NULL);
 
 		if (layer != NULL) {
 			if (layer->layer_surface != NULL &&
@@ -1253,7 +1718,7 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 			}
 		} else {
 			struct ox_view *view =
-				desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+				desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy, NULL);
 			if (view != NULL && view != server->focused) {
 				/* Click-to-focus; the click itself is forwarded
 				 * to the application as usual. */
@@ -1262,30 +1727,63 @@ handle_cursor_button(struct wl_listener *listener, void *data)
 				   suspend_click(server, seat->cursor->x, seat->cursor->y)) {
 				/* A suspended-window card was clicked: launch the
 				 * app and swallow the press (and its release). */
-				seat->swallow_button = true;
 				wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 				return;
 			}
 		}
+
+		/* Make sure pointer focus is on the exact surface under the
+		 * cursor (popup/subsurface, layer surface or view) before the
+		 * client sees the press. */
+		process_cursor_motion(seat, event->time_msec, 0, 0, 0, 0);
+
+		slot->swallowed = false;
+		wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button,
+					       WL_POINTER_BUTTON_STATE_PRESSED);
+		seat_pointer_begin_implicit_grab(seat);
+		press_cursor_button(seat, &event->pointer->base, event->time_msec, event->button,
+				    WL_POINTER_BUTTON_STATE_PRESSED, seat->cursor->x, seat->cursor->y);
+		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
+		return;
 	}
 
-	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && seat->grab_mode != OX_GRAB_NONE) {
-		if (event->button == seat->grab_button) {
+	struct ox_pointer_button *slot = pointer_button_find(seat, event->button);
+	if (slot == NULL) {
+		/* A release without a tracked press must not be injected into a
+		 * client: it would end a drag that the client never started. */
+		if (event->button == seat->grab_button && seat->grab_mode != OX_GRAB_NONE) {
 			seat_end_grab(seat);
 		}
 		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 		return;
 	}
 
-	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && seat->swallow_button) {
-		seat->swallow_button = false;
+	bool swallowed = slot->swallowed;
+	slot->down = false;
+	slot->button = 0;
+	slot->swallowed = false;
+
+	if (swallowed) {
+		if (event->button == seat->grab_button && seat->grab_mode != OX_GRAB_NONE) {
+			seat_end_grab(seat);
+		}
+		if (!pointer_client_buttons_held(seat) && seat->grab_mode == OX_GRAB_NONE) {
+			process_cursor_motion(seat, event->time_msec, 0, 0, 0, 0);
+		}
 		wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 		return;
 	}
 
-	wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button, event->state);
-	press_cursor_button(seat, &event->pointer->base, event->time_msec, event->button, event->state, seat->cursor->x,
-			    seat->cursor->y);
+	wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button,
+				       WL_POINTER_BUTTON_STATE_RELEASED);
+	if (!pointer_client_buttons_held(seat)) {
+		seat_pointer_end_implicit_grab(seat);
+		if (seat->grab_mode == OX_GRAB_NONE) {
+			/* Re-evaluate hover focus at the release position: the
+			 * drag may have ended over another window or the desktop. */
+			process_cursor_motion(seat, event->time_msec, 0, 0, 0, 0);
+		}
+	}
 	wlr_idle_notifier_v1_notify_activity(server->idle, seat->seat);
 }
 
@@ -1477,32 +1975,65 @@ process_cursor_motion(struct ox_seat *seat, uint32_t time_msec, double dx, doubl
 		seat_warp_to_constraint(seat, seat->active_constraint);
 	}
 
-	double sx, sy;
 	struct wlr_seat *wlr_seat = seat->seat;
-	struct wlr_surface *surface = NULL;
 
-	struct wlr_surface *layer_surface = NULL;
-	struct ox_layer_surface *layer =
-		layer_surface_at(seat->server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy);
-	if (layer != NULL) {
-		wlr_seat_pointer_notify_enter(wlr_seat, layer_surface, sx, sy);
-		wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+	if (pointer_client_buttons_held(seat)) {
+		/* Implicit pointer grab: keep sending motion to the surface
+		 * that received the press, even after the cursor leaves its
+		 * window.  Without this a drag outside the window loses
+		 * pointer focus and the release never reaches the client. */
+		struct wlr_surface *grab_surface = seat->pointer_grab_surface;
+		struct wlr_scene_node *grab_node = seat->pointer_grab_node;
+		if (grab_surface != NULL && grab_node != NULL &&
+		    wlr_seat->pointer_state.focused_surface == grab_surface) {
+			int origin_x, origin_y;
+			if (wlr_scene_node_coords(grab_node, &origin_x, &origin_y) &&
+			    time_msec != (uint32_t) -1) {
+				double sx = seat->cursor->x - origin_x;
+				double sy = seat->cursor->y - origin_y;
+				wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+			}
+		} else if (grab_surface != NULL &&
+			   wlr_seat->pointer_state.focused_surface != grab_surface) {
+			/* Surface vanished while a button was held. */
+			seat_pointer_end_implicit_grab(seat);
+		}
 	} else {
-		struct ox_view *view =
-			desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
-		if (!view) {
-			wlr_seat_pointer_clear_focus(wlr_seat);
-		} else {
-			/* Фокус — только по клику и клавишам. Hover-фокус
-			 * возвращал фокус окну под курсором от любого дрожания
-			 * тачпада — переключение «не срабатывало». */
-			struct ox_server *server = seat->server;
-			wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
+		double sx, sy;
+		struct wlr_surface *surface = NULL;
+		struct wlr_surface *layer_surface = NULL;
+		struct wlr_scene_node *scene_node = NULL;
+		struct ox_layer_surface *layer =
+			layer_surface_at(seat->server, seat->cursor->x, seat->cursor->y, &layer_surface, &sx, &sy,
+					 &scene_node);
+		if (layer != NULL) {
+			seat_pointer_enter(seat, layer_surface, scene_node, sx, sy);
 			wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
+		} else {
+			struct ox_view *view = desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y,
+							       &surface, &sx, &sy, &scene_node);
+			if (!view) {
+				seat_pointer_clear_focus_now(seat);
+			} else {
+				/* Фокус — только по клику и клавишам. Hover-фокус
+				 * возвращал фокус окну под курсором от любого дрожания
+				 * тачпада — переключение «не срабатывало». */
+				struct ox_server *server = seat->server;
+				seat_pointer_enter(seat, surface, scene_node, sx, sy);
+				wlr_seat_pointer_notify_motion(wlr_seat, time_msec, sx, sy);
 
-			/* Resize affordance on the master divider. */
-			if (tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
-				wlr_cursor_set_xcursor(seat->cursor, server->xcursor_manager, "ew-resize");
+				/* Default is click-to-focus (hover used to steal focus from
+				 * touchpad jitter); follow_mouse opts into Hyprland-style
+				 * focus-under-cursor.  Pointer locks (games) never steal. */
+				if (server->settings.follow_mouse > 0 && seat->active_constraint == NULL &&
+				    view != server->focused) {
+					seat_set_focus(seat, view);
+				}
+
+				/* Resize affordance on the master divider. */
+				if (tile_divider_hit(server, seat->cursor->x, seat->cursor->y)) {
+					wlr_cursor_set_xcursor(seat->cursor, server->xcursor_manager, "ew-resize");
+				}
 			}
 		}
 	}
@@ -1659,6 +2190,12 @@ handle_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&seat->request_set_selection.link);
 	wl_list_remove(&seat->request_set_primary_selection.link);
 
+	struct ox_keyboard *kb, *kb_tmp;
+	wl_list_for_each_safe (kb, kb_tmp, &seat->keyboards, link) {
+		wl_list_remove(&kb->link);
+		wl_list_remove(&kb->destroy.link);
+		free(kb);
+	}
 	struct ox_keyboard_group *group, *group_tmp;
 	wl_list_for_each_safe (group, group_tmp, &seat->keyboard_groups, link) {
 		wlr_keyboard_group_destroy(group->wlr_group);
@@ -1673,6 +2210,7 @@ handle_destroy(struct wl_listener *listener, void *data)
 		handle_touch_destroy(&touch->destroy, NULL);
 	}
 	seat_drop_constraints(seat);
+	pointer_focus_detach_node(seat);
 	wl_list_remove(&seat->new_input.link);
 
 	if (seat->cursor) {
@@ -1742,6 +2280,7 @@ seat_create(struct ox_server *server, struct wlr_backend *backend)
 	wl_list_init(&seat->pointers);
 	wl_list_init(&seat->touch);
 	wl_list_init(&seat->constraints);
+	wl_list_init(&seat->pointer_focus_node_destroy.link);
 
 	seat->new_input.notify = handle_new_input;
 	wl_signal_add(&backend->events.new_input, &seat->new_input);

@@ -40,6 +40,11 @@ struct ox_view {
 	int workspace;            /* 0-based, one per Super+1..9 */
 	bool on_stage;
 	bool fullscreen;
+	/* User-toggled maximize (Super+Alt+F): the window occupies the whole
+	 * usable area (panels stay visible, unlike fullscreen) until toggled
+	 * off, floated, tiled back or dragged.  Distinct from conf_max, which
+	 * is only the maximized state last told to the client. */
+	bool maximized;
 	/* Freely placed by the user (mouse move/resize): the view keeps its
 	 * own box instead of taking a slot in the master/stack layout. */
 	bool floating;

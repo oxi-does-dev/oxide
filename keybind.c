@@ -21,6 +21,7 @@
 #include <wlr/util/log.h>
 
 #include "keybind.h"
+#include "seat.h"
 #include "server.h"
 #include "session.h"
 #include "settings.h"
@@ -44,6 +45,7 @@ enum ox_action {
 	OX_ACT_MOVE_WORKSPACE_NEXT,
 	OX_ACT_FLOAT,
 	OX_ACT_FULLSCREEN,
+	OX_ACT_MAXIMIZE,
 	OX_ACT_ZOOM,
 	OX_ACT_TILE,
 	OX_ACT_CYCLE_PREV,
@@ -51,6 +53,7 @@ enum ox_action {
 	OX_ACT_SWAP_PREV,
 	OX_ACT_SWAP_NEXT,
 	OX_ACT_RELOAD,
+	OX_ACT_RELOAD_CONFIG,
 	OX_ACT_RESIZE_MASTER,
 	OX_ACT_WALLPAPER,
 	OX_ACT_LAUNCHER,
@@ -62,6 +65,12 @@ enum ox_action {
 	OX_ACT_RECORD,
 	OX_ACT_DRAW_CLEAR,
 	OX_ACT_DRAW_COLOR,
+	OX_ACT_DRAW_TOGGLE,
+	OX_ACT_DRAW_ERASE,
+	OX_ACT_ACCEL,
+	OX_ACT_ACCEL_UP,
+	OX_ACT_ACCEL_DOWN,
+	OX_ACT_ACCEL_RESET,
 };
 
 struct ox_binding {
@@ -69,6 +78,7 @@ struct ox_binding {
 	uint32_t keycode;
 	enum ox_action action;
 	int arg;
+	double speed; /* exact value for ACCEL */
 	char *text; /* command for SPAWN, signal name for SIGNAL */
 };
 
@@ -150,6 +160,7 @@ static const struct {
 	{"move-workspace-next", OX_ACT_MOVE_WORKSPACE_NEXT},
 	{"float", OX_ACT_FLOAT},
 	{"fullscreen", OX_ACT_FULLSCREEN},
+	{"maximize", OX_ACT_MAXIMIZE},
 	{"zoom", OX_ACT_ZOOM},
 	{"tile", OX_ACT_TILE},
 	{"cycle-prev", OX_ACT_CYCLE_PREV},
@@ -157,6 +168,7 @@ static const struct {
 	{"swap-prev", OX_ACT_SWAP_PREV},
 	{"swap-next", OX_ACT_SWAP_NEXT},
 	{"reload", OX_ACT_RELOAD},
+	{"reload-config", OX_ACT_RELOAD_CONFIG},
 	{"wallpaper", OX_ACT_WALLPAPER},
 	{"launcher", OX_ACT_LAUNCHER},
 	{"clipboard", OX_ACT_CLIPBOARD},
@@ -167,6 +179,11 @@ static const struct {
 	{"record", OX_ACT_RECORD},
 	{"draw-clear", OX_ACT_DRAW_CLEAR},
 	{"draw-color", OX_ACT_DRAW_COLOR},
+	{"draw-toggle", OX_ACT_DRAW_TOGGLE},
+	{"draw-erase", OX_ACT_DRAW_ERASE},
+	{"accel-up", OX_ACT_ACCEL_UP},
+	{"accel-down", OX_ACT_ACCEL_DOWN},
+	{"accel-reset", OX_ACT_ACCEL_RESET},
 };
 
 /* Chords are just data: changing a default does not touch seat.c. */
@@ -179,6 +196,7 @@ static const char *const DEFAULT_BINDINGS[] = {
 	"super+shift+q = quit",
 	"super+alt+space = float",
 	"super+alt+r = reload",
+	"super+ctrl+alt+r = reload-config",
 	"super+alt+Left = move-workspace-prev",
 	"super+alt+Right = move-workspace-next",
 	"super+w = zoom",
@@ -191,6 +209,7 @@ static const char *const DEFAULT_BINDINGS[] = {
 	"super+a = ai",
 	"super+f = fullscreen",
 	"super+shift+f = fullscreen",
+	"super+alt+f = maximize",
 	"super+m = zoom",
 	"super+shift+m = zoom",
 	"super+x = zoom",
@@ -202,6 +221,8 @@ static const char *const DEFAULT_BINDINGS[] = {
 	"super+shift+r = record",
 	"super+shift+g = draw-clear",
 	"super+ctrl+g = draw-color",
+	"super+g = draw-toggle",
+	"super+alt+g = draw-erase",
 	"super+ctrl+h = resize-master -5",
 	"super+ctrl+l = resize-master 5",
 	"super+l = lock",
@@ -218,6 +239,8 @@ static const char *const DEFAULT_BINDINGS[] = {
 	"super+shift+j = swap-next",
 	"super+shift+Up = swap-prev",
 	"super+shift+Down = swap-next",
+	"super+alt+minus = accel-down",
+	"super+alt+equal = accel-up",
 };
 
 static char *
@@ -330,6 +353,7 @@ parse_action(struct ox_server *server, const char *text, struct ox_binding *out)
 {
 	out->action = OX_ACT_NONE;
 	out->arg = 0;
+	out->speed = 0.0;
 	out->text = NULL;
 
 	const char *command = NULL;
@@ -361,6 +385,19 @@ parse_action(struct ox_server *server, const char *text, struct ox_binding *out)
 	}
 
 	if (strcasecmp(text, "none") == 0 || strcasecmp(text, "unbind") == 0) {
+		return true;
+	}
+
+	/* Exact speed, e.g. "accel -0.25".  Parsed before the integer verbs
+	 * so the fractional part is not swallowed by %d. */
+	if (strncasecmp(text, "accel ", 6) == 0) {
+		char *end = NULL;
+		double speed = strtod(text + 6, &end);
+		if (end == text + 6 || *trim(end) != '\0' || speed < -1.0 || speed > 1.0) {
+			return false;
+		}
+		out->action = OX_ACT_ACCEL;
+		out->speed = speed;
 		return true;
 	}
 
@@ -527,6 +564,13 @@ keybind_destroy(struct ox_server *server)
 	bindings_cap = 0;
 }
 
+void
+keybind_reload(struct ox_server *server)
+{
+	keybind_destroy(server);
+	keybind_init(server);
+}
+
 static void
 execute(struct ox_server *server, const struct ox_binding *binding)
 {
@@ -584,6 +628,9 @@ execute(struct ox_server *server, const struct ox_binding *binding)
 	case OX_ACT_FULLSCREEN:
 		tile_toggle_fullscreen(server);
 		break;
+	case OX_ACT_MAXIMIZE:
+		tile_toggle_maximized(server);
+		break;
 	case OX_ACT_ZOOM:
 		tile_zoom_master(server);
 		break;
@@ -604,6 +651,9 @@ execute(struct ox_server *server, const struct ox_binding *binding)
 		break;
 	case OX_ACT_RELOAD:
 		session_reload(server);
+		break;
+	case OX_ACT_RELOAD_CONFIG:
+		server_reload_config(server);
 		break;
 	case OX_ACT_RESIZE_MASTER:
 		tile_resize_master(server, binding->arg / 100.0);
@@ -637,6 +687,24 @@ execute(struct ox_server *server, const struct ox_binding *binding)
 		break;
 	case OX_ACT_DRAW_COLOR:
 		ox_signal("drawcolor");
+		break;
+	case OX_ACT_DRAW_TOGGLE:
+		ox_signal("drawtoggle");
+		break;
+	case OX_ACT_DRAW_ERASE:
+		ox_signal("drawerase");
+		break;
+	case OX_ACT_ACCEL:
+		seat_set_accel_speed(server->seat, binding->speed);
+		break;
+	case OX_ACT_ACCEL_UP:
+		seat_adjust_accel(server->seat, 0.1);
+		break;
+	case OX_ACT_ACCEL_DOWN:
+		seat_adjust_accel(server->seat, -0.1);
+		break;
+	case OX_ACT_ACCEL_RESET:
+		seat_set_accel_speed(server->seat, 0.0);
 		break;
 	}
 }

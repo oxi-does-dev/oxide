@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -26,6 +28,7 @@
 #include <wlr/util/log.h>
 
 #include "ipc.h"
+#include "rocksy.h"
 #include "tile.h"
 #include "seat.h"
 #include "server.h"
@@ -293,6 +296,19 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 	 * full 1..N strip, including empty workspaces, so it needs both. */
 	buf_printf(b, ",\"workspace\":%d,\"workspace_count\":%d",
 		   server->workspace + 1, server->settings.workspaces);
+	buf_printf(b, ",\"accel_speed\":%.2f,\"accel_profile\":", server->accel_speed);
+	buf_json_string(b, seat_accel_profile_name(server->seat));
+	/* Rocksy canvas coordinates (driftwm parity): origin at the centre
+	 * of the output layout box, Y up, camera fixed at 0,0 zoom 1 (Oxide
+	 * has no pan/zoom camera).  The shell hit-tests winAt() and anchors
+	 * drawing strokes to window centres in exactly this convention;
+	 * raw lx/ly (top-left, Y down) made strokes miss their windows. */
+	struct wlr_box usable, full;
+	tile_geometry(server, &usable, &full);
+	double center_x = (double) full.x + (double) full.width / 2.0;
+	double center_y = (double) full.y + (double) full.height / 2.0;
+	(void) usable;
+	buf_puts(b, ",\"camera\":[0,0],\"zoom\":1");
 	buf_puts(b, ",\"windows\":[");
 
 	bool first = true;
@@ -320,13 +336,17 @@ ipc_snapshot(struct ox_server *server, struct ox_buf *b)
 		buf_puts(b, view->floating ? "true" : "false");
 		buf_puts(b, ",\"fullscreen\":");
 		buf_puts(b, view->fullscreen ? "true" : "false");
+		buf_puts(b, ",\"maximized\":");
+		buf_puts(b, view->maximized ? "true" : "false");
 		buf_puts(b, ",\"slot\":null");
 		buf_puts(b, ",\"frame\":");
 		buf_printf(b, "%d", tile_workspace_number(view));
 		buf_puts(b, ",\"frame_size\":");
 		buf_printf(b, "%d", tile_workspace_size(view));
 		buf_puts(b, ",\"position\":[");
-		buf_printf(b, "%d,%d]", view->lx, view->ly);
+		int px = (int) lround((double) view->lx + (double) view->conf_w / 2.0 - center_x);
+		int py = (int) lround(center_y - ((double) view->ly + (double) view->conf_h / 2.0));
+		buf_printf(b, "%d,%d]", px, py);
 		buf_puts(b, ",\"size\":[");
 		buf_printf(b, "%d,%d]", view->conf_w, view->conf_h);
 		buf_putc(b, '}');
@@ -414,6 +434,28 @@ reply_focused(struct ox_buf *b, struct ox_view *view, bool json)
 	free(app_id);
 }
 
+/* A runtime `setoption` wins over the flag the session was launched
+ * with, for that key only; everything else keeps its CLI override. */
+static void
+clear_cli_override_for_key(struct ox_server *server, const char *key)
+{
+	if (strcasecmp(key, "accel_speed") == 0 || strcasecmp(key, "sensitivity") == 0) {
+		server->accel_speed_cli_set = false;
+	} else if (strcasecmp(key, "accel_profile") == 0 || strcasecmp(key, "profile") == 0) {
+		server->accel_profile_cli_set = false;
+	} else if (strcasecmp(key, "output_mode") == 0 || strcasecmp(key, "multi_output_mode") == 0) {
+		server->output_mode_cli_set = false;
+	} else if (strcasecmp(key, "server_decoration") == 0 || strcasecmp(key, "decoration") == 0) {
+		server->xdg_decoration_cli_set = false;
+	} else if (strcasecmp(key, "log_level") == 0 || strcasecmp(key, "debug") == 0) {
+		server->log_level_cli_set = false;
+	} else if (strcasecmp(key, "allow_vt_switch") == 0 || strcasecmp(key, "vt_switch") == 0) {
+		server->vt_switch_cli_set = false;
+	} else if (strcasecmp(key, "xwayland") == 0) {
+		server->xwayland_cli_set = false;
+	}
+}
+
 /* Returns true when the connection should stay open. */
 static bool
 handle_command(struct ipc_client *client, char *line)
@@ -461,6 +503,81 @@ handle_command(struct ipc_client *client, char *line)
 		}
 		bool ok = !b.oom && ipc_send(client, b.data, b.len);
 		(void) ok;
+		free(b.data);
+		return false;
+	}
+
+	if (strcmp(cmd, "accel") == 0) {
+		if (argc == 1) {
+			buf_printf(&b, "%.2f %s\n", server->accel_speed,
+				   seat_accel_profile_name(server->seat));
+		} else {
+			char *end = NULL;
+			double speed = strtod(argv[1], &end);
+			if (end == argv[1] || *end != '\0' ||
+					!seat_set_accel_speed(server->seat, speed)) {
+				buf_puts(&b, "{\"Err\":\"invalid acceleration speed, expected -1.0..1.0\"}\n");
+			} else {
+				buf_puts(&b, "{\"Ok\":true}\n");
+			}
+		}
+		(void) (!b.oom && ipc_send(client, b.data, b.len));
+		free(b.data);
+		return false;
+	}
+
+	if (strcmp(cmd, "accel-profile") == 0) {
+		if (argc == 1) {
+			buf_printf(&b, "%s\n", seat_accel_profile_name(server->seat));
+		} else if (seat_set_accel_profile_name(server->seat, argv[1])) {
+			buf_puts(&b, "{\"Ok\":true}\n");
+		} else {
+			buf_puts(&b, "{\"Err\":\"invalid acceleration profile, expected adaptive or flat\"}\n");
+		}
+		(void) (!b.oom && ipc_send(client, b.data, b.len));
+		free(b.data);
+		return false;
+	}
+
+	if (strcmp(cmd, "reload-config") == 0) {
+		if (server_reload_config(server)) {
+			buf_puts(&b, "{\"Ok\":true}\n");
+		} else {
+			buf_puts(&b, "{\"Err\":\"config reload failed\"}\n");
+		}
+		(void) (!b.oom && ipc_send(client, b.data, b.len));
+		free(b.data);
+		return false;
+	}
+
+	if (strcmp(cmd, "getoption") == 0 || strcmp(cmd, "get") == 0) {
+		char value[OX_COMMAND_MAX];
+		if (argc < 2) {
+			buf_puts(&b, "{\"Err\":\"option missing\"}\n");
+		} else if (settings_get_value(&server->settings, argv[1], value, sizeof(value))) {
+			buf_printf(&b, "%s\n", value);
+		} else {
+			buf_puts(&b, "{\"Err\":\"unknown option\"}\n");
+		}
+		(void) (!b.oom && ipc_send(client, b.data, b.len));
+		free(b.data);
+		return false;
+	}
+
+	if (strcmp(cmd, "setoption") == 0 || strcmp(cmd, "set") == 0 || strcmp(cmd, "keyword") == 0) {
+		if (argc < 3) {
+			buf_puts(&b, "{\"Err\":\"option and value required\"}\n");
+		} else if (settings_set_value(&server->settings, argv[1], argv[2])) {
+			clear_cli_override_for_key(server, argv[1]);
+			server_apply_settings(server);
+			if (strcasecmp(argv[1], "shell") == 0 || strcasecmp(argv[1], "shell_command") == 0) {
+				rocksy_reload(server);
+			}
+			buf_puts(&b, "{\"Ok\":true}\n");
+		} else {
+			buf_puts(&b, "{\"Err\":\"invalid or unknown option\"}\n");
+		}
+		(void) (!b.oom && ipc_send(client, b.data, b.len));
 		free(b.data);
 		return false;
 	}
@@ -538,6 +655,20 @@ handle_command(struct ipc_client *client, char *line)
 				tile_toggle_fullscreen(server);
 			}
 			ok = true;
+		} else if (strcmp(action, "maximize-window") == 0) {
+			/* Super+Alt+F: fill the usable area, panels stay
+			 * visible (not fullscreen).  Optional on|off|toggle. */
+			const char *mode = argc > 2 ? argv[2] : "toggle";
+			if (server->focused != NULL) {
+				if (strcmp(mode, "on") == 0) {
+					tile_set_maximized(server->focused, true);
+				} else if (strcmp(mode, "off") == 0) {
+					tile_set_maximized(server->focused, false);
+				} else {
+					tile_toggle_maximized(server);
+				}
+				ok = true;
+			}
 		} else if (strcmp(action, "maximize") == 0 || strcmp(action, "master") == 0) {
 			tile_zoom_master(server);
 			ok = true;
@@ -563,10 +694,21 @@ handle_command(struct ipc_client *client, char *line)
 			/* The shell rotates ~/Pictures/wallpapers on this signal. */
 			ox_signal("wallpaper");
 			ok = true;
+		} else if (strcmp(action, "accel") == 0) {
+			if (argc > 2) {
+				char *end = NULL;
+				double speed = strtod(argv[2], &end);
+				ok = end != argv[2] && *end == '\0' &&
+				     seat_set_accel_speed(server->seat, speed);
+			}
+		} else if (strcmp(action, "accel-profile") == 0) {
+			ok = argc > 2 && seat_set_accel_profile_name(server->seat, argv[2]);
 		} else if (strcmp(action, "reload") == 0) {
 			/* Live reload: сохранить сессию и exec себя заново. */
 			session_reload(server);
 			ok = true;
+		} else if (strcmp(action, "reload-config") == 0) {
+			ok = server_reload_config(server);
 		} else if (strcmp(action, "quit") == 0) {
 			server_terminate(server);
 			ok = true;

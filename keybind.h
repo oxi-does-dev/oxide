@@ -23,6 +23,8 @@ struct ox_server;
 
 void keybind_init(struct ox_server *server);
 void keybind_destroy(struct ox_server *server);
+/* Rebuild the binding table from the (already reloaded) settings. */
+void keybind_reload(struct ox_server *server);
 bool keybind_handle(struct ox_server *server, uint32_t keycode, uint32_t modifiers);
 
 #endif

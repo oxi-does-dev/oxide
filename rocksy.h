@@ -11,5 +11,7 @@
  * of the way. */
 void rocksy_startup(struct ox_server *server);
 void rocksy_shutdown(struct ox_server *server);
+/* Restart the shell (used when shell_command changes on config reload). */
+void rocksy_reload(struct ox_server *server);
 
 #endif

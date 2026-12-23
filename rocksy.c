@@ -295,5 +295,15 @@ rocksy_shutdown(struct ox_server *server)
 		wl_event_source_remove(server->shell_respawn_timer);
 		server->shell_respawn_timer = NULL;
 	}
+	if (server->shell_stopping) {
+		server->shell_stopping = false;
+	}
+}
+
+void
+rocksy_reload(struct ox_server *server)
+{
+	rocksy_shutdown(server);
+	rocksy_startup(server);
 }
 
