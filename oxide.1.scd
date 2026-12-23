@@ -44,6 +44,9 @@ column. The divider can also be dragged with the left mouse button.
 *OXIDE_MASTER_RATIO* overrides the default ratio.
 
 *Super+F* toggles true fullscreen (covering layer-shell panels).
+*Super+Alt+F* maximizes the window over the usable area without going
+fullscreen: the panels stay visible. Toggling it again (or floating,
+*Super+C* or dragging) returns the window to the layout.
 *Super+Alt+Space* toggles floating, the only state in which windows may
 overlap: *Super+Left mouse button* drags the window and *Super+Right mouse
 button* resizes it from the nearest corner. *Super+C* puts a floating or
@@ -66,9 +69,20 @@ oxide msg state
 oxide msg subscribe --json
 oxide msg focus --json | --id N
 oxide msg layout
+oxide msg accel
+oxide msg accel <speed>
+oxide msg accel-profile
+oxide msg accel-profile adaptive|flat
+oxide msg action accel <speed>
+oxide msg action accel-profile adaptive|flat
+oxide msg reload-config
+oxide msg getoption <key>
+oxide msg setoption <key> <value>
+oxide msg action reload-config
 oxide msg action switch-layout next|prev
 oxide msg action cycle
 oxide msg action fullscreen on|off|toggle
+oxide msg action maximize-window on|off|toggle
 oxide msg action master
 oxide msg action swap next|prev
 oxide msg action float-toggle
@@ -85,7 +99,37 @@ In *state*, *workspace* is the active workspace (1-based) and
 setting, 9 by default). Each window reports its workspace as *frame*
 (1-based) and the number of windows on that workspace as *frame_size*;
 *slot* is always *null* and *mode* is *tile*. *position* and *size* are
-included for the shell's drawing overlay.
+included for the shell's drawing overlay: *position* is the window
+centre in canvas coordinates (origin at the output-layout centre, Y up,
+*camera* [0,0] and *zoom* 1), matching *driftwm msg* so Rocksy can
+anchor drawing strokes to windows. *accel_speed* and
+*accel_profile* are the current pointer acceleration settings.
+
+*oxide msg accel* prints the current acceleration speed and profile
+(for example *-0.50 adaptive*); with a value it changes the speed of
+every connected pointer immediately, without a restart. The same goes
+for *accel-profile*. This is what the *accel-up*, *accel-down*,
+*accel-reset* and *accel* <speed> key-binding actions use.
+
+*oxide msg reload-config* re-reads the configuration file and applies it
+live (layout, decoration, animations, input devices, monitors and key
+bindings). XWayland and the cursor theme only change on a full restart
+(*oxide msg action reload*). *oxide msg getoption <key>* prints a setting
+and *oxide msg setoption <key> <value>* (alias *keyword*) changes it at
+runtime, like *hyprctl keyword*.
+
+With *OXIDE_BACKEND_SOCKET* set in the environment, oxide runs behind
+*oxide-proxy* (contrib/oxide-proxy): clients connect to the public
+socket named by *OXIDE_PUBLIC_DISPLAY* (default *wayland-1*), which the
+proxy owns, and oxide listens only on the backend socket in
+*$XDG_RUNTIME_DIR*. A live reload (or any compositor restart) then does
+not kill applications: the proxy replays their Wayland objects onto the
+new instance and they keep running, at most with a short pause and a
+fresh configure. Session save/restore is disabled in this mode. Known
+limits: X11 windows still restart with XWayland, and protocols without
+a shipped XML description are not replayed (their clients keep working
+until the first reload, then lose their objects); the Rocksy shell
+respawns as usual.
 
 The JSON envelope matches *driftwm msg* so the same shell helpers work with
 both compositors.
@@ -95,12 +139,13 @@ both compositors.
 *-a* <speed>
 	Set the pointer acceleration speed, between -1.0 (slowest) and 1.0
 	(fastest). The default is 0.0. Only applied to devices that support
-	libinput pointer acceleration.
+	libinput pointer acceleration. Can be changed at runtime with
+	*oxide msg accel* <speed> or the accel key-binding actions.
 
 *-A* <profile>
 	Set the pointer acceleration profile. Supported values are *adaptive*
 	(default) and *flat*. Only applied to devices that support the given
-	profile.
+	profile. Can be changed at runtime with *oxide msg accel-profile*.
 
 *-d*
 	Don't draw client side decorations when possible.
@@ -129,38 +174,130 @@ both compositors.
 
 Oxide reads *$XDG_CONFIG_HOME/oxide/config* (default
 *~/.config/oxide/config*), then applies the *OXIDE_* environment
-overrides.
-The file uses *key = value* lines and *#* comments; *[keys]* starts the
-key-binding section:
+overrides; command-line flags win over both. The format is
+Hyprland-flavoured: *key = value* lines (with *#* comments) grouped in
+sections, *$variables*, and *source = file* includes. The original flat
+keys (*gap*, *border*, *anim_ms*, ...) keep working at the top level.
+A commented example with every setting lives in
+*contrib/oxide.conf.example*.
 
 ```
+$mainMod = SUPER
+
+[general]
 workspaces = 9
-gap = 10
-border = 2
+gaps_in = 10
+gaps_out = 10
+border_size = 2
+layout = master
 master_ratio = 0.6
-anim_ms = 170
+master_side = left
+smart_gaps = false
+new_window_position = bottom
+
+[decoration]
+active_border_color = #88C0D0
+inactive_border_color = #4C566A
+border_enabled = true
+
+[animations]
+enabled = true
+workspace_ms = 170
+workspace_easing = ease_out
+
+[input]
+kb_layout = us,ru
+kb_options = grp:caps_toggle,caps:shift
+kb_repeat_rate = 25
+kb_repeat_delay = 600
+numlock_by_default = false
+accel_speed = -0.5
+accel_profile = adaptive
+natural_scroll = true
+left_handed = false
+tap_to_click = true
+dwt = true
+click_method = button_areas
+scroll_method = two_finger
+follow_mouse = 0
+
+[misc]
 terminal = kitty
 terminal_alt = alacritty
+xwayland = true
+allow_vt_switch = false
+server_decoration = true
+output_mode = extend
+log_level = info
+cursor_theme = Bibata-Original-Ice
+cursor_size = 24
+float_apps = thunar,pcmanfm
+
+monitor = *, preferred, auto, 1
+env = EDITOR, nvim
+exec_once = foot --server
+windowrule = float, class:^(thunar|pcmanfm)$
 
 [keys]
 super+p = spawn wofi --show drun
 super+alt+1 = move-workspace 1
 super+bracketleft = workspace-prev
+bind = $mainMod, Q, killactive
 ```
+
+*[general]* holds the workspace count, *gaps_in*/*gaps_out* (space
+between windows / between the screen edge and the border), *border_size*,
+*layout* (only *master*), *master_ratio*, *master_side* (*left*/*right*),
+*smart_gaps*, *new_window_position* (*bottom*/*top*/*master*),
+*master_min_width*, *float_ratio*/*float_max_ratio*,
+*float_min_width*/*float_min_height* and *divider_hit_width*.
+*[decoration]* holds the border colours (*#RRGGBB[AA]* or Hyprland's
+*0xAARRGGBB*) and *border_enabled*. *[animations]* holds the workspace
+slide *enabled*, *workspace_ms* and *workspace_easing*
+(*linear*/*ease_out*/*ease_out_quad*/*ease_in_out*).
+
+*[input]* holds the keyboard rules (*kb_layout*, *kb_variant*,
+*kb_options*, *kb_model*, *kb_rules* — empty fields fall back to the
+XKB_DEFAULT_ environment), *kb_repeat_rate*/*kb_repeat_delay*,
+*numlock_by_default*, the pointer knobs *accel_speed*/*accel_profile*,
+*natural_scroll*, *left_handed*, *tap_to_click*, *tap_drag*,
+*tap_drag_lock*, *dwt*, *middle_emulation*, *click_method*,
+*scroll_method*, *scroll_button*, *tap_button_map*,
+*clickfinger_button_map*, and *follow_mouse* (0 = click-to-focus,
+1/2 = focus follows the cursor). *[misc]* holds the commands
+(*terminal*, *terminal_alt*, *lock*, *volume_up/down/mute*, *shell*),
+*xwayland*, *allow_vt_switch*, *server_decoration*, *output_mode*
+(*extend*/*last*), *log_level*, *restore_session*, the cursor settings,
+*float_apps*, *float_transient*, *divider_drag*, *super_tap_launcher*
+and *wheel_workspace*.
+
+Standalone lines: *monitor = name-or-*, resolution[@refresh]|preferred,
+pos|auto, scale[, vrr, 1][, transform, N] configures an output
+(*disabled* turns it off); *env = NAME, value* exports a variable for
+child processes; *exec_once = command* runs once at startup;
+*windowrule = effect, class:REGEX, ...* floats/tiles/fullscreens or
+moves windows to a workspace (effects *float*, *tile*, *fullscreen*,
+*workspace N*; criteria *class:*, *title:*, *workspace:*, *floating:*,
+*fullscreen:*); *source = file* includes another config file.
 
 A chord is a combination of *super*, *alt*, *ctrl* and *shift* plus a key
 name (*a*..*z*, *0*..*9*, *Return*, *space*, *Left*, *F1*..*F12*,
 *minus*, *bracketleft*, ...), or a raw evdev code such as *key:25*.
 Bindings match physical keycodes, so they work in every layout. The last
-binding for a chord wins; *none* removes it.
+binding for a chord wins; *none* removes it. Hyprland-style
+*bind = MODS, KEY, dispatcher, args* lines are accepted in *[keys]* too
+(*exec*, *killactive*, *workspace*, *movetoworkspace*, *togglefloating*,
+*fullscreen*, *cyclenext/prev*, *swapnext/prev*, *movefocus*, *exit*,
+*forcerendererreload*).
 
 Supported actions: *spawn* <command>, *signal* <name>, *terminal*,
 *terminal-alt*, *lock*, *close*, *quit*, *workspace* <N>,
 *move-workspace* <N>, *workspace-prev*, *workspace-next*,
 *move-workspace-prev*, *move-workspace-next*, *float*, *fullscreen*,
 *zoom*, *tile*, *cycle-prev*, *cycle-next*, *swap-prev*, *swap-next*,
-*reload*, *resize-master* <percent>, *wallpaper*, *launcher*, *clipboard*,
-*ai*, *dash*, *screenshot*, *record*, *draw-clear* and *draw-color*.
+*reload*, *reload-config*, *resize-master* <percent>, *wallpaper*, *launcher*, *clipboard*,
+*ai*, *dash*, *screenshot*, *record*, *draw-clear*, *draw-color*,
+*accel* <speed>, *accel-up*, *accel-down* and *accel-reset*.
 
 Holding *Super* and turning the vertical wheel switches workspaces; with
 *Alt* held too the focused window is sent to that workspace instead, just
@@ -220,6 +357,11 @@ _OXIDE_COLOR_FOCUS_, _OXIDE_COLOR_NORMAL_
 _OXIDE_ANIM_MS_
 	Duration of the workspace slide animation in milliseconds
 	(default: 170). 0 disables the animation.
+
+_OXIDE_ACCEL_, _OXIDE_ACCEL_PROFILE_
+	Initial pointer acceleration speed (-1.0..1.0) and profile
+	(*adaptive* or *flat*). *-a* and *-A* on the command line still win.
+	See *oxide msg accel* for changing them at runtime.
 
 _OXIDE_SHELL_
 	Command for the integrated shell (default: the *rocksy* wrapper, which

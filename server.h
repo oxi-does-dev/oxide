@@ -52,6 +52,7 @@ enum ox_multi_output_mode {
 };
 
 struct ox_view;
+struct wlr_server_decoration_manager;
 
 struct ox_server {
 	struct wl_display *wl_display;
@@ -80,6 +81,14 @@ struct ox_server {
 	bool started_nested;
 	bool reload_pending;
 	char exe_path[4096];
+
+	/* Proxy mode (OXIDE_BACKEND_SOCKET): oxide слушает только приватный
+	 * backend-сокет, клиенты ходят через oxide-proxy на публичном
+	 * (OXIDE_PUBLIC_DISPLAY). Сессию при этом не сохраняем и не
+	 * спавним заново: клиентов держит прокси через reload/exec. */
+	bool proxy_mode;
+	char backend_socket[256];
+	char public_display[64];
 
 	/* Layer shell (see layer.c). */
 	struct wlr_layer_shell_v1 *layer_shell;
@@ -206,9 +215,30 @@ struct ox_server {
 	bool accel_speed_set;
 	int accel_profile;
 
+	/* Command-line overrides (-a/-A/-m/-d/-D/-s/-x).  They win over the
+	 * config file at startup and are re-applied on a config reload, so
+	 * editing the file does not silently drop the launcher's flags. */
+	bool accel_speed_cli_set;
+	bool accel_profile_cli_set;
+	bool output_mode_cli_set;
+	bool xdg_decoration_cli_set;
+	bool log_level_cli_set;
+	bool vt_switch_cli_set;
+	bool xwayland_cli_set;
+	struct wlr_server_decoration_manager *server_decoration_manager;
+
 	enum wlr_log_importance log_level;
 };
 
 void server_terminate(struct ox_server *server);
+
+/* Push the current settings into every subsystem (tile, seat, outputs,
+ * decorations, logging).  Command-line overrides still win. */
+void server_apply_settings(struct ox_server *server);
+
+/* Re-read the config file and apply it live.  A few things (XWayland,
+ * cursor theme) can only take effect at the next full restart and are
+ * logged as such. */
+bool server_reload_config(struct ox_server *server);
 
 #endif

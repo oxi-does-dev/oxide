@@ -164,6 +164,9 @@ save_entry(FILE *f, struct ox_server *server, struct ox_view *view)
 void
 session_save(struct ox_server *server)
 {
+	if (!server->settings.restore_session) {
+		return;
+	}
 	char path[512], apps[512];
 	restore_paths(server, path, sizeof(path), apps, sizeof(apps));
 
@@ -389,8 +392,14 @@ session_reload(struct ox_server *server)
 	if (server == NULL || server->reload_pending) {
 		return;
 	}
-	wlr_log(WLR_INFO, "oxide: reload requested, saving session");
-	session_save(server);
+	if (server->proxy_mode) {
+		/* Клиенты живут в oxide-proxy и мигрируют сами: сохранять
+		 * сессию и спавнить заново не нужно и вредно (дубли окон). */
+		wlr_log(WLR_INFO, "oxide: reload requested (proxy mode, session not saved)");
+	} else {
+		wlr_log(WLR_INFO, "oxide: reload requested, saving session");
+		session_save(server);
+	}
 
 	setenv("OXIDE_RESTORE", "1", true);
 	/* The old instance exported its own Wayland socket and Xwayland

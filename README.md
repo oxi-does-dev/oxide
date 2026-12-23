@@ -11,7 +11,9 @@ Oxide — Wayland-композитор на базе [Cage](https://github.com/c
   окна добавляются в стек справа; `Super+W` или `Super+M` делает текущее
   окно мастером, `Super+Shift+J/K` меняет окна местами в стеке;
 - `Super+Ctrl+H/L` или перетаскивание границы мышью меняет ширину мастера;
-- `Super+F` — настоящий fullscreen (закрывает и панель), `Super+C` —
+- `Super+F` — настоящий fullscreen (закрывает и панель), `Super+Alt+F` —
+  maximize без fullscreen (панель остаётся видимой, окно занимает всю
+  рабочую область; повторное нажатие возвращает в раскладку), `Super+C` —
   вернуть floating/fullscreen-окно в раскладку;
 - `Super+Alt+Space` — floating: единственный режим, где окна могут
   перекрываться; двигать (`Super+ЛКМ`) и масштабировать (`Super+ПКМ`);
@@ -82,37 +84,89 @@ command -v tgp >/dev/null && (pgrep -x tgp >/dev/null || setsid -f tgp)
 ## Конфигурация
 
 Все настройки читаются из `$XDG_CONFIG_HOME/oxide/config` (обычно
-`~/.config/oxide/config`), затем перекрываются переменными `OXIDE_*`.
-Формат — `ключ = значение`, комментарии с `#`:
+`~/.config/oxide/config`), затем перекрываются переменными `OXIDE_*`;
+флаги командной строки (`-a/-A/-m/-d/-D/-s/-x`) выигрывают у файла и
+сохраняются при reload-config. Формат — в духе Hyprland: секции,
+`$переменные`, `source = файл`, комментарии с `#` (в т.ч. хвостовые у
+значений). Старые плоские ключи (`gap`, `border`, `anim_ms`, ...) продолжают
+работать на верхнем уровне. Полный закомментированный пример со всеми
+ключами — `contrib/oxide.conf.example`.
 
 ```ini
-workspaces = 9          # 1..32, сколько ячеек рисует бар
-gap = 10                # зазор между окнами
-border = 2              # рамка окна
-master_ratio = 0.6      # ширина мастер-колонки
-anim_ms = 170           # слайд пространств, 0 — выключить
-xwayland = true
+$mainMod = SUPER
 
+[general]
+workspaces = 9            # 1..32
+gaps_in = 10              # между окнами
+gaps_out = 10             # от края экрана до рамки
+border_size = 2
+master_ratio = 0.6        # ширина мастер-колонки
+master_side = left        # left | right
+smart_gaps = false        # true — без зазоров при одном окне
+new_window_position = bottom  # bottom | top | master
+
+[decoration]
+active_border_color = #88C0D0
+inactive_border_color = #4C566A   # #RRGGBB[AA] или 0xAARRGGBB
+border_enabled = true
+
+[animations]
+enabled = true
+workspace_ms = 170        # слайд пространств, 0 — выключить
+workspace_easing = ease_out  # linear | ease_out | ease_out_quad | ease_in_out
+
+[input]
+kb_layout = us,ru         # пусто — env XKB_DEFAULT_* (ставит launcher)
+kb_options = grp:caps_toggle,caps:shift
+kb_repeat_rate = 25
+kb_repeat_delay = 600
+numlock_by_default = false
+accel_speed = -0.5        # -1..1, можно менять на лету
+accel_profile = adaptive  # adaptive | flat | default
+natural_scroll = true
+left_handed = false
+tap_to_click = true
+dwt = true                # disable while typing
+click_method = button_areas
+scroll_method = two_finger
+follow_mouse = 0          # 0 — фокус по клику, 1/2 — за курсором
+
+[misc]
 terminal = kitty
 terminal_alt = alacritty
 lock = swaylock -f -c 0a0f0f --grace-sec 2 -K
 volume_up = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+
 volume_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
 volume_mute = wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
-color_focus = #88C0D0
-color_normal = #4C566A
+# shell = off             # пусто — rocksy, off — без шелла
+xwayland = true
+allow_vt_switch = false
+server_decoration = true
+output_mode = extend      # extend | last
+log_level = info
+cursor_theme = Bibata-Original-Ice
+cursor_size = 24
+float_apps = thunar,pcmanfm,dolphin
 
-# Пусто — встроенный запуск rocksy; off — без шелла;
-# иначе команда, запускаемая через sh -c.
-# shell = off
+monitor = *, preferred, auto, 1
+env = EDITOR, nvim
+# exec_once = foot --server
+windowrule = float, class:^(thunar|pcmanfm)$
 
 [keys]
-super+Return = terminal
 super+p = spawn wofi --show drun
 super+alt+1 = move-workspace 1
 super+bracketleft = workspace-prev
-super+bracketright = workspace-next
+bind = $mainMod, Q, killactive
 ```
+
+Строки вне секций: `monitor = имя|*, разрешение[@Гц]|preferred, позиция|auto,
+масштаб[, vrr, 1][, transform, N]` настраивает монитор (`disabled` —
+выключить); `env = ИМЯ, значение` экспортирует переменную детям;
+`exec_once = команда` запускается один раз при старте; `windowrule =
+эффект, class:REGEX, ...` (эффекты `float`/`tile`/`fullscreen`/
+`workspace N`, критерии `class:`/`title:`/`workspace:`/`floating:`)
+управляет новыми окнами; `source = файл` подключает другой конфиг.
 
 Секция `[keys]` полностью перекрывает встроенную таблицу: тот же аккорд
 заменяет действие, `none` — отвязывает клавишу. Аккорд состоит из
@@ -124,11 +178,35 @@ super+bracketright = workspace-next
 `lock`, `close`, `quit`, `workspace N`, `move-workspace N`,
 `workspace-prev|next`, `move-workspace-prev|next`, `float`, `fullscreen`,
 `zoom`, `tile`, `cycle-prev|next`, `swap-prev|next`, `reload`,
-`resize-master -N|+N` (проценты), `wallpaper`, `launcher`, `clipboard`,
-`emoji`, `ai`, `dash`, `screenshot`, `record`, `draw-clear`, `draw-color`.
+`reload-config`, `resize-master -N|+N` (проценты), `wallpaper`, `launcher`,
+`clipboard`, `emoji`, `ai`, `dash`, `screenshot`, `record`, `draw-clear`, `draw-color`,
+`accel <скорость>`, `accel-up`, `accel-down`, `accel-reset`.
+В `[keys]` также принимаются строки в стиле Hyprland:
+`bind = SUPER SHIFT, T, exec, kitty` (диспетчеры `exec`, `killactive`,
+`workspace`, `movetoworkspace`, `togglefloating`, `fullscreen`,
+`cyclenext/prev`, `movefocus`, `exit`, `forcerendererreload`).
 
-Переменные окружения: `OXIDE_WORKSPACES`, `OXIDE_GAP`, `OXIDE_BORDER`,
-`OXIDE_MASTER_RATIO`, `OXIDE_ANIM_MS`, `OXIDE_XWAYLAND`,
+Всё применяется на лету без перезапуска сессии: `oxide msg reload-config`
+перечитывает файл, `oxide msg getoption gaps_in` печатает значение,
+`oxide msg keyword gaps_in 20` меняет его сразу (как `hyprctl keyword`).
+
+Скорость мыши меняется на лету без перезапуска: `oxide msg accel` покажет
+текущие значения, `oxide msg accel -0.25` и
+`oxide msg accel-profile flat` применят их ко всем подключённым мышам
+сразу (то же самое делает `wm-msg action accel -0.25`).
+
+Переменные окружения: `OXIDE_WORKSPACES`, `OXIDE_GAP`, `OXIDE_GAPS_IN`,
+`OXIDE_GAPS_OUT`, `OXIDE_BORDER`, `OXIDE_BORDER_SIZE`, `OXIDE_MASTER_RATIO`,
+`OXIDE_MASTER_SIDE`, `OXIDE_SMART_GAPS`, `OXIDE_ANIM_MS`,
+`OXIDE_ANIMATIONS_ENABLED`, `OXIDE_WORKSPACE_EASING`, `OXIDE_ACCEL`,
+`OXIDE_ACCEL_PROFILE`, `OXIDE_FOLLOW_MOUSE`, `OXIDE_XWAYLAND`,
+`OXIDE_ALLOW_VT_SWITCH`, `OXIDE_SERVER_DECORATION`, `OXIDE_OUTPUT_MODE`,
+`OXIDE_LOG_LEVEL`, `OXIDE_RESTORE_SESSION`, `OXIDE_CURSOR_THEME`,
+`OXIDE_CURSOR_SIZE`, `OXIDE_CURSOR_NAME`, `OXIDE_FLOAT_APPS`,
+`OXIDE_FLOAT_TRANSIENT`, `OXIDE_KB_LAYOUT`, `OXIDE_KB_OPTIONS`,
+`OXIDE_KB_REPEAT_RATE`, `OXIDE_KB_REPEAT_DELAY`, `OXIDE_NUMLOCK_BY_DEFAULT`,
+`OXIDE_NATURAL_SCROLL`, `OXIDE_LEFT_HANDED`, `OXIDE_TAP_TO_CLICK`,
+`OXIDE_DWT`, `OXIDE_CLICK_METHOD`, `OXIDE_SCROLL_METHOD`,
 `OXIDE_TERMINAL`, `OXIDE_TERMINAL_ALT`, `OXIDE_LOCK`, `OXIDE_VOLUME_UP`,
 `OXIDE_VOLUME_DOWN`, `OXIDE_VOLUME_MUTE`, `OXIDE_SHELL`,
 `OXIDE_COLOR_FOCUS`, `OXIDE_COLOR_NORMAL`. `OXIDE_CONFIG` указывает
@@ -145,11 +223,13 @@ super+bracketright = workspace-next
 | `Super+S` | дашборд Rocksy (часы, железо, таймер, окна) |
 | `Super+V` / `Super+A` | буфер обмена / AI-панель |
 | `Super+F` | fullscreen (поверх панели), повторно — обратно |
+| `Super+Alt+F` | maximize без fullscreen (панель видна), повторно — обратно |
 | `Super+C` | вернуть окно в раскладку (из floating/fullscreen) |
 | `Super+Alt+Space` | floating-режим окна |
 | `Super+M`, `Super+W` | сделать текущее окно мастером |
 | `Super+Shift+J/K` | поменять окно местами со следующим/предыдущим в стеке |
 | `Super+Ctrl+H/L` | уже / шире мастер-колонка |
+| `Super+Alt+Minus/Equal` | медленнее / быстрее мышь (ускорение ±0.1) |
 | перетащить границу ЛКМ | то же самое мышью |
 | `Super+1`..`Super+9` | перейти на рабочее пространство (до `workspaces`) |
 | `Super+wheel up/down` | предыдущее / следующее рабочее пространство |
@@ -164,6 +244,7 @@ super+bracketright = workspace-next
 | `Super+Shift+G` | очистить рисование |
 | `Super+L` | lock (интегрированный шелл, иначе swaylock) |
 | `Super+Alt+R` | сохранить сессию и перезапустить oxide |
+| `Super+Ctrl+Alt+R` | перечитать конфиг на лету (как `oxide msg reload-config`) |
 | медиа-клавиши | громкость, mute |
 
 Встроенные бинды — лишь значения по умолчанию; секция `[keys]` в
@@ -171,7 +252,7 @@ super+bracketright = workspace-next
 «Конфигурация»).
 
 Клик фокусирует окно и передаётся приложению; наведение курсора фокус не
-меняет. Колесо мыши с зажатым `Super` листает пространства (вбок — окна
+меняет (если не включён `follow_mouse = 1` в `[input]`). Колесо мыши с зажатым `Super` листает пространства (вбок — окна
 в стеке), а с `Super+Alt` — переносит окно на соседнее пространство.
 `Super+ЛКМ` двигает и `Super+ПКМ` масштабирует только **floating**-окно;
 окно в раскладке неподвижно (сначала `Super+Alt+Space`, потом тащить).
@@ -209,6 +290,7 @@ oxide msg layout                     # короткий код раскладк�
 oxide msg action switch-layout next  # переключить XKB-группу
 oxide msg action cycle               # следующее окно
 oxide msg action fullscreen on|off|toggle
+oxide msg action maximize-window on|off|toggle
 oxide msg action master              # сделать окно мастером
 oxide msg action swap next|prev      # поменять местами в стеке
 oxide msg action float-toggle        # отцепить/вернуть окно
@@ -220,6 +302,12 @@ oxide msg action close-window
 oxide msg action reload              # сохранить сессию и перезапустить
 oxide msg action quit
 ```
+
+Запуск за `oxide-proxy` (contrib/oxide-proxy): прокси держит публичный
+сокет (`wayland-1`), oxide слушает только backend-сокет из
+`OXIDE_BACKEND_SOCKET`, клиенты при reload/перезапуске oxide не
+перезапускаются — прокси replay-ит их объекты на новый инстанс.
+Подробности и ограничения — в man page (раздел про reload).
 
 Формат совместим с `driftwm msg`, чтобы одни и те же хелперы Rocksy
 работали в обеих сессиях. `~/.local/bin/wm-msg` выбирает oxide, если найден

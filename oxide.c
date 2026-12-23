@@ -32,6 +32,8 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_drm.h>
 #include <wlr/types/wlr_export_dmabuf_v1.h>
+#include <wlr/types/wlr_ext_image_capture_source_v1.h>
+#include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
@@ -155,19 +157,23 @@ set_cloexec(int fd)
 }
 
 static struct wlr_xcursor_manager *
-create_xcursor_manager(void)
+create_xcursor_manager(struct ox_server *server)
 {
-	const char *theme = getenv("XCURSOR_THEME");
-	const char *size_str = getenv("XCURSOR_SIZE");
-
+	const char *theme = server->settings.cursor_theme[0] != '\0' ? server->settings.cursor_theme
+									      : getenv("XCURSOR_THEME");
 	int32_t size = XCURSOR_SIZE;
-	if (size_str) {
-		char *end_ptr = NULL;
-		unsigned long value = strtoul(size_str, &end_ptr, 10);
-		if (end_ptr != size_str && *end_ptr == '\0') {
-			size = (int32_t) value;
-		} else {
-			wlr_log(WLR_ERROR, "Invalid value for XCURSOR_SIZE: '%s'", size_str);
+	if (server->settings.cursor_size > 0) {
+		size = server->settings.cursor_size;
+	} else {
+		const char *size_str = getenv("XCURSOR_SIZE");
+		if (size_str) {
+			char *end_ptr = NULL;
+			unsigned long value = strtoul(size_str, &end_ptr, 10);
+			if (end_ptr != size_str && *end_ptr == '\0') {
+				size = (int32_t) value;
+			} else {
+				wlr_log(WLR_ERROR, "Invalid value for XCURSOR_SIZE: '%s'", size_str);
+			}
 		}
 	}
 
@@ -298,6 +304,105 @@ usage(FILE *file, const char *oxide)
 		oxide);
 }
 
+static int
+accel_profile_from_name(const char *name)
+{
+	if (strcmp(name, "adaptive") == 0) {
+		return LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
+	}
+	if (strcmp(name, "flat") == 0) {
+		return LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT;
+	}
+	return LIBINPUT_CONFIG_ACCEL_PROFILE_NONE;
+}
+
+static const char *
+accel_profile_name_from_int(int profile)
+{
+	if (profile == LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT) {
+		return "flat";
+	}
+	if (profile == LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE) {
+		return "adaptive";
+	}
+	return "default";
+}
+
+static enum wlr_log_importance
+log_level_from_name(const char *name)
+{
+	if (strcmp(name, "error") == 0) {
+		return WLR_ERROR;
+	}
+	if (strcmp(name, "debug") == 0) {
+		return WLR_DEBUG;
+	}
+	return WLR_INFO; /* "info" and "warn" */
+}
+
+static const char *
+log_level_name(enum wlr_log_importance level)
+{
+	if (level == WLR_DEBUG) {
+		return "debug";
+	}
+	if (level == WLR_ERROR) {
+		return "error";
+	}
+	return "info";
+}
+
+/* Copy the effective runtime fields from settings, honouring the
+ * command-line overrides recorded by parse_args(). */
+static void
+sync_runtime_from_settings(struct ox_server *server)
+{
+	struct ox_settings *settings = &server->settings;
+
+	if (server->accel_speed_cli_set) {
+		settings->accel_speed = server->accel_speed;
+		settings->accel_speed_set = true;
+	} else {
+		server->accel_speed = settings->accel_speed;
+		server->accel_speed_set = settings->accel_speed_set;
+	}
+	if (server->accel_profile_cli_set) {
+		snprintf(settings->accel_profile, sizeof(settings->accel_profile), "%s",
+			 accel_profile_name_from_int(server->accel_profile));
+	} else {
+		server->accel_profile = accel_profile_from_name(settings->accel_profile);
+	}
+	if (server->output_mode_cli_set) {
+		snprintf(settings->output_mode, sizeof(settings->output_mode), "%s",
+			 server->output_mode == OXIDE_MULTI_OUTPUT_MODE_LAST ? "last" : "extend");
+	} else {
+		server->output_mode = strcmp(settings->output_mode, "last") == 0
+			? OXIDE_MULTI_OUTPUT_MODE_LAST
+			: OXIDE_MULTI_OUTPUT_MODE_EXTEND;
+	}
+	if (server->xdg_decoration_cli_set) {
+		settings->server_decoration = server->xdg_decoration;
+	} else {
+		server->xdg_decoration = settings->server_decoration;
+	}
+	if (server->log_level_cli_set) {
+		snprintf(settings->log_level, sizeof(settings->log_level), "%s",
+			 log_level_name(server->log_level));
+	} else {
+		server->log_level = log_level_from_name(settings->log_level);
+	}
+	if (server->vt_switch_cli_set) {
+		settings->allow_vt_switch = server->allow_vt_switch;
+	} else {
+		server->allow_vt_switch = settings->allow_vt_switch;
+	}
+	if (server->xwayland_cli_set) {
+		settings->xwayland = server->enable_xwayland;
+	} else {
+		server->enable_xwayland = settings->xwayland;
+	}
+}
+
 static bool
 parse_args(struct ox_server *server, int argc, char *argv[])
 {
@@ -316,25 +421,26 @@ parse_args(struct ox_server *server, int argc, char *argv[])
 				return false;
 			}
 			server->accel_speed_set = true;
+			server->accel_speed_cli_set = true;
 			break;
 		}
 		case 'A':
-			if (strcmp(optarg, "adaptive") == 0) {
-				server->accel_profile = LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
-			} else if (strcmp(optarg, "flat") == 0) {
-				server->accel_profile = LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT;
-			} else {
+			server->accel_profile = accel_profile_from_name(optarg);
+			if (server->accel_profile == LIBINPUT_CONFIG_ACCEL_PROFILE_NONE) {
 				wlr_log(WLR_ERROR,
 					"Invalid acceleration profile %s, expected 'adaptive' or 'flat'",
 					optarg);
 				return false;
 			}
+			server->accel_profile_cli_set = true;
 			break;
 		case 'd':
 			server->xdg_decoration = true;
+			server->xdg_decoration_cli_set = true;
 			break;
 		case 'D':
 			server->log_level = WLR_DEBUG;
+			server->log_level_cli_set = true;
 			break;
 		case 'h':
 			usage(stdout, argv[0]);
@@ -342,18 +448,22 @@ parse_args(struct ox_server *server, int argc, char *argv[])
 		case 'm':
 			if (strcmp(optarg, "last") == 0) {
 				server->output_mode = OXIDE_MULTI_OUTPUT_MODE_LAST;
+				server->output_mode_cli_set = true;
 			} else if (strcmp(optarg, "extend") == 0) {
 				server->output_mode = OXIDE_MULTI_OUTPUT_MODE_EXTEND;
+				server->output_mode_cli_set = true;
 			}
 			break;
 		case 's':
 			server->allow_vt_switch = true;
+			server->vt_switch_cli_set = true;
 			break;
 		case 'v':
 			fprintf(stdout, "Oxide version " OXIDE_VERSION "\n");
 			exit(0);
 		case 'x':
 			server->enable_xwayland = false;
+			server->xwayland_cli_set = true;
 			break;
 		default:
 			usage(stderr, argv[0]);
@@ -389,38 +499,113 @@ spawn_detached(const char *command)
 	}
 }
 
-/* Run ~/.config/oxide/autostart (one sh -c command per line).  Runs after
- * WAYLAND_DISPLAY and the IPC socket exist, so the shell finds us. */
+/* Run ~/.config/oxide/autostart (one sh -c command per line), then the
+ * config file's exec_once list.  Runs after WAYLAND_DISPLAY and the IPC
+ * socket exist, so the shell finds us. */
 static void
 run_autostart(struct ox_server *server)
 {
 	const char *path = server->settings.autostart_path;
 
-	FILE *file = fopen(path, "r");
+	FILE *file = path[0] != '\0' ? fopen(path, "r") : NULL;
 	if (file == NULL) {
-		wlr_log(WLR_DEBUG, "No autostart file at %s", path);
-		return;
+		if (path[0] != '\0') {
+			wlr_log(WLR_DEBUG, "No autostart file at %s", path);
+		}
+	} else {
+		char line[2048];
+		while (fgets(line, sizeof line, file) != NULL) {
+			char *start = line;
+			while (*start == ' ' || *start == '\t') {
+				start++;
+			}
+			char *end = start + strlen(start);
+			while (end > start && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
+					       end[-1] == '\t')) {
+				*--end = '\0';
+			}
+			if (*start == '\0' || *start == '#') {
+				continue;
+			}
+			wlr_log(WLR_INFO, "Autostart: %s", start);
+			spawn_detached(start);
+		}
+		fclose(file);
 	}
 
-	char line[2048];
-	while (fgets(line, sizeof line, file) != NULL) {
-		char *start = line;
-		while (*start == ' ' || *start == '\t') {
-			start++;
-		}
-		char *end = start + strlen(start);
-		while (end > start && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
-				       end[-1] == '\t')) {
-			*--end = '\0';
-		}
-		if (*start == '\0' || *start == '#') {
-			continue;
-		}
-		wlr_log(WLR_INFO, "Autostart: %s", start);
-		spawn_detached(start);
+	for (int i = 0; i < server->settings.exec_once_len; i++) {
+		wlr_log(WLR_INFO, "exec-once: %s", server->settings.exec_once[i]);
+		spawn_detached(server->settings.exec_once[i]);
+	}
+}
+
+void
+server_apply_settings(struct ox_server *server)
+{
+	sync_runtime_from_settings(server);
+
+	if (server->log_level != wlr_log_get_verbosity()) {
+		wlr_log_init(server->log_level, NULL);
+	}
+	if (server->server_decoration_manager != NULL) {
+		wlr_server_decoration_manager_set_default_mode(server->server_decoration_manager,
+			server->xdg_decoration ? WLR_SERVER_DECORATION_MANAGER_MODE_SERVER
+					       : WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
+	}
+	if (server->seat != NULL) {
+		seat_apply_input_settings(server->seat);
+	}
+	tile_apply_settings(server);
+	if (server->output_layout != NULL) {
+		output_apply_settings(server);
+	}
+}
+
+bool
+server_reload_config(struct ox_server *server)
+{
+	if (server == NULL || server->wl_display == NULL) {
+		return false;
 	}
 
-	fclose(file);
+	char old_shell[OX_COMMAND_MAX];
+	bool old_xwayland = server->settings.xwayland;
+	char old_cursor_theme[128];
+	int old_cursor_size = server->settings.cursor_size;
+	char old_cursor_name[128];
+	snprintf(old_shell, sizeof(old_shell), "%s", server->settings.shell_command);
+	snprintf(old_cursor_theme, sizeof(old_cursor_theme), "%s", server->settings.cursor_theme);
+	snprintf(old_cursor_name, sizeof(old_cursor_name), "%s", server->settings.cursor_name);
+
+	/* Drop exports from the previous [env] list before replacing it. */
+	for (int i = 0; i < server->settings.env_vars_len; i++) {
+		unsetenv(server->settings.env_vars[i].name);
+	}
+
+	settings_free(&server->settings);
+	settings_defaults(&server->settings);
+	settings_load(&server->settings);
+	settings_apply_env(&server->settings);
+
+	server_apply_settings(server);
+	keybind_reload(server);
+	tile_arrange(server);
+
+	if (strcmp(old_shell, server->settings.shell_command) != 0) {
+		rocksy_reload(server);
+	}
+	if (old_xwayland != server->settings.xwayland) {
+		wlr_log(WLR_INFO, "oxide: xwayland change needs a restart (Super+Alt+R) to take effect");
+	}
+	if (strcmp(old_cursor_theme, server->settings.cursor_theme) != 0 ||
+	    old_cursor_size != server->settings.cursor_size ||
+	    strcmp(old_cursor_name, server->settings.cursor_name) != 0) {
+		wlr_log(WLR_INFO, "oxide: cursor theme/size change needs a restart (Super+Alt+R) to take effect");
+	}
+
+	wlr_log(WLR_INFO, "oxide: config reloaded from %s", server->settings.config_path);
+	ipc_broadcast(server);
+	return true;
 }
 
 int
@@ -458,22 +643,38 @@ main(int argc, char *argv[])
 	 * Xwayland) must not leak into a reload of a TTY session. */
 	server.started_nested = getenv("WAYLAND_DISPLAY") != NULL || getenv("WAYLAND_SOCKET") != NULL;
 
+	/* Proxy mode: публичный Wayland-сокет держит oxide-proxy, oxide
+	 * слушает backend-сокет из окружения и не создаёт публичный. */
+	const char *backend_sock = getenv("OXIDE_BACKEND_SOCKET");
+	if (backend_sock != NULL && backend_sock[0] != '\0') {
+		const char *public_disp = getenv("OXIDE_PUBLIC_DISPLAY");
+		server.proxy_mode = true;
+		snprintf(server.backend_socket, sizeof(server.backend_socket), "%s", backend_sock);
+		snprintf(server.public_display, sizeof(server.public_display), "%s",
+			 (public_disp != NULL && public_disp[0] != '\0') ? public_disp : "wayland-1");
+	}
+
 	/* All tunables in one place: defaults, then ~/.config/oxide/config,
 	 * then OXIDE_* environment overrides.  Command-line flags still win
-	 * (parse_args runs afterwards). */
+	 * (parse_args runs afterwards and records them as CLI overrides). */
 	settings_defaults(&server.settings);
 	settings_load(&server.settings);
-	server.enable_xwayland = server.settings.xwayland;
+	sync_runtime_from_settings(&server);
 
 #ifdef DEBUG
 	server.log_level = WLR_DEBUG;
+	server.log_level_cli_set = true;
 #endif
 
 	if (!parse_args(&server, argc, argv)) {
 		return 1;
 	}
+	/* Re-sync so a flag that parse_args overrode also lands in settings
+	 * (getoption and friends read the settings copy). */
+	sync_runtime_from_settings(&server);
 
 	wlr_log_init(server.log_level, NULL);
+	settings_apply_env(&server.settings);
 
 	/* IPC subscribers (the shell's state streams, status bars) vanish all
 	 * the time — on restart, on a crash, when a pipe closes. A broadcast
@@ -666,7 +867,7 @@ main(int argc, char *argv[])
 	server.new_output.notify = handle_new_output;
 	wl_signal_add(&server.backend->events.new_output, &server.new_output);
 
-	server.xcursor_manager = create_xcursor_manager();
+	server.xcursor_manager = create_xcursor_manager(&server);
 	if (!server.xcursor_manager) {
 		wlr_log(WLR_ERROR, "Unable to create XCursor manager");
 		ret = 1;
@@ -735,6 +936,7 @@ main(int argc, char *argv[])
 		ret = 1;
 		goto end;
 	}
+	server.server_decoration_manager = server_decoration_manager;
 	wlr_server_decoration_manager_set_default_mode(
 		server_decoration_manager, server.xdg_decoration ? WLR_SERVER_DECORATION_MANAGER_MODE_SERVER
 								 : WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
@@ -770,6 +972,23 @@ main(int argc, char *argv[])
 
 	if (!wlr_screencopy_manager_v1_create(server.wl_display)) {
 		wlr_log(WLR_ERROR, "Unable to create the screencopy manager");
+		ret = 1;
+		goto end;
+	}
+
+	/* Modern capture path (ext-image-copy-capture): what current
+	 * xdg-desktop-portal-wlr/Discord WebRTC actually negotiates.
+	 * The legacy screencopy manager above makes grim-style tools work,
+	 * but XDPW 0.8 fails its target negotiation on it ("No supported
+	 * targets specified").  The output source manager exposes one
+	 * capture source per output automatically. */
+	if (!wlr_ext_output_image_capture_source_manager_v1_create(server.wl_display, 1)) {
+		wlr_log(WLR_ERROR, "Unable to create the ext output image capture source manager");
+		ret = 1;
+		goto end;
+	}
+	if (!wlr_ext_image_copy_capture_manager_v1_create(server.wl_display, 1)) {
+		wlr_log(WLR_ERROR, "Unable to create the ext image copy capture manager");
 		ret = 1;
 		goto end;
 	}
@@ -874,8 +1093,9 @@ main(int argc, char *argv[])
 			if (!wlr_xcursor_manager_load(server.xcursor_manager, 1)) {
 				wlr_log(WLR_ERROR, "Cannot load XWayland XCursor theme");
 			}
-			struct wlr_xcursor *xcursor =
-				wlr_xcursor_manager_get_xcursor(server.xcursor_manager, DEFAULT_XCURSOR, 1);
+			struct wlr_xcursor *xcursor = wlr_xcursor_manager_get_xcursor(
+				server.xcursor_manager,
+				server.settings.cursor_name[0] != '\0' ? server.settings.cursor_name : DEFAULT_XCURSOR, 1);
 			if (xcursor) {
 				struct wlr_xcursor_image *image = xcursor->images[0];
 				wlr_xwayland_set_cursor(xwayland, wlr_xcursor_image_get_buffer(image), image->hotspot_x,
@@ -885,11 +1105,23 @@ main(int argc, char *argv[])
 	}
 #endif
 
-	const char *socket = wl_display_add_socket_auto(server.wl_display);
-	if (!socket) {
-		wlr_log_errno(WLR_ERROR, "Unable to open Wayland socket");
-		ret = 1;
-		goto end;
+	const char *socket;
+	if (server.proxy_mode) {
+		socket = server.public_display;
+		if (wl_display_add_socket(server.wl_display, server.backend_socket) != 0) {
+			wlr_log_errno(WLR_ERROR, "Unable to open backend socket %s", server.backend_socket);
+			ret = 1;
+			goto end;
+		}
+		wlr_log(WLR_INFO, "oxide: proxy mode, backend socket %s, public display %s (oxide-proxy)",
+			server.backend_socket, server.public_display);
+	} else {
+		socket = wl_display_add_socket_auto(server.wl_display);
+		if (!socket) {
+			wlr_log_errno(WLR_ERROR, "Unable to open Wayland socket");
+			ret = 1;
+			goto end;
+		}
 	}
 
 	if (!wlr_backend_start(server.backend)) {
@@ -918,11 +1150,22 @@ main(int argc, char *argv[])
 	 * the apps back immediately; a normal start (after logout or a
 	 * reboot) shows clickable stand-ins instead, so the desktop is not
 	 * flooded with every app the user had open last time. */
-	session_load(&server);
-	if (getenv("OXIDE_RESTORE") != NULL) {
-		session_spawn_all(&server);
+	if (server.proxy_mode) {
+		/* Клиентов держит oxide-proxy: они пережили и exec, и полный
+		 * перезапуск композитора. Спавнить/показывать stand-ins нельзя —
+		 * окна уже на месте, прокси сделает им replay. */
+		wlr_log(WLR_INFO, "oxide: proxy mode, session restore skipped (clients held by oxide-proxy)");
+		tile_arrange(&server);
+	} else if (server.settings.restore_session) {
+		session_load(&server);
+		if (getenv("OXIDE_RESTORE") != NULL) {
+			session_spawn_all(&server);
+		} else {
+			suspend_build_all(&server);
+			tile_arrange(&server);
+		}
 	} else {
-		suspend_build_all(&server);
+		wlr_log(WLR_INFO, "oxide: session restore disabled by config");
 		tile_arrange(&server);
 	}
 

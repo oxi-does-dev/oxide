@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+# oxide-proxy — прозрачный прокси Wayland-сокета для live-reload oxide.
+#
+# Клиенты ходят на публичный сокет прокси (wayland-1), oxide слушает
+# приватный backend-сокет (oxide-backend.sock). Прокси форвардит протокол
+# клиент<->композитор и ведёт журнал создания объектов. Когда композитор
+# перезапускается (reload: destroy клиентов + exec), соединения клиентов
+# с прокси не рвутся: прокси ждёт новый backend, переподключается и
+# replay-ит журнал (bind глобалов, поверхности, пулы, буферы, toplevel...)
+# с новыми ID, после чего форвардит дальше с маппингом ID в обе стороны.
+# Приложения миграцию не замечают (кроме паузы и свежего configure).
+#
+# Нужен OXIDE_BACKEND_SOCKET в окружении oxide (см. oxide.1.scd).
+# Запуск: oxide-proxy [--public PATH] [--backend PATH] [--verbose]
+
+import argparse
+import array
+import collections
+import errno
+import os
+import selectors
+import socket
+import struct
+import sys
+import time
+import traceback
+import xml.etree.ElementTree as ET
+
+VERBOSE = False
+
+
+def log(*args):
+    print("[oxide-proxy %s]" % time.strftime("%H:%M:%S"), *args,
+          file=sys.stderr, flush=True)
+
+
+def vlog(*args):
+    if VERBOSE:
+        log(*args)
+
+
+# ── таблицы протоколов из XML ──────────────────────────────────────────
+
+class Arg:
+    __slots__ = ("name", "type", "interface", "allow_null")
+
+    def __init__(self, name, typ, interface, allow_null):
+        self.name = name
+        self.type = typ
+        self.interface = interface
+        self.allow_null = allow_null
+
+
+class Sig:
+    __slots__ = ("name", "args", "destructor")
+
+    def __init__(self, name, args, destructor):
+        self.name = name
+        self.args = args
+        self.destructor = destructor
+
+
+# iface -> (requests, events)
+INTERFACES = {}
+
+
+def _load_xml(path):
+    try:
+        root = ET.parse(path).getroot()
+    except Exception:
+        return
+    for iface in root.iter("interface"):
+        iname = iface.get("name")
+        if not iname:
+            continue
+
+        def msgs(tag):
+            out = []
+            for m in iface.iter(tag):
+                args = []
+                for a in m.iter("arg"):
+                    args.append(Arg(a.get("name") or "", a.get("type") or "",
+                                    a.get("interface"),
+                                    a.get("allow-null") == "true"))
+                out.append(Sig(m.get("name") or "", args,
+                               m.get("type") == "destructor"))
+            return out
+
+        req, ev = msgs("request"), msgs("event")
+        cur = INTERFACES.get(iname)
+        if cur is None:
+            INTERFACES[iname] = (req, ev)
+            continue
+
+        # Тот же интерфейс из файла другой версии/линейки (stable против
+        # unstable): заменяем только при совместимом расширении — имена
+        # и сигнатуры аргументов по индексам совпадают. Иначе остаётся
+        # первый (приоритет загрузки: stable перед unstable).
+        def compat(old, new):
+            for o, n in zip(old, new):
+                if o.name != n.name:
+                    return False
+                if [(a.type, a.interface) for a in o.args] != \
+                   [(a.type, a.interface) for a in n.args]:
+                    return False
+            return True
+
+        old_req, old_ev = cur
+        if compat(old_req, req) and len(req) > len(old_req):
+            old_req = req
+        if compat(old_ev, ev) and len(ev) > len(old_ev):
+            old_ev = ev
+        INTERFACES[iname] = (old_req, old_ev)
+
+
+def load_protocols():
+    wp = os.environ.get("WAYLAND_PROTOCOLS_DIR",
+                        "/usr/share/wayland-protocols")
+    # Порядок важен при конфликтах имён: сначала локальные протоколы
+    # пользователя, потом core, stable, staging, unstable, wlr.
+    roots = [p for p in os.environ.get("OXIDE_PROXY_PROTOCOLS", "")
+             .split(":") if p]
+    roots += ["/usr/share/wayland", os.path.join(wp, "stable"),
+              os.path.join(wp, "staging"), os.path.join(wp, "unstable"),
+              "/usr/share/wlr-protocols"]
+    for rt in roots:
+        if not os.path.isdir(rt):
+            continue
+        for dirpath, _dirs, files in os.walk(rt):
+            for f in sorted(files):
+                if f.endswith(".xml"):
+                    _load_xml(os.path.join(dirpath, f))
+    # wl_registry.bind в XML — только (name, id): libwayland на проводе
+    # добавляет interface(string) и version(uint) между ними. Без этого
+    # патча парсинг bind рассинхронизирует весь поток.
+    ent = INTERFACES.get("wl_registry")
+    if ent is not None:
+        for sig in ent[0]:
+            if sig.name == "bind":
+                sig.args = [Arg("name", "uint", None, False),
+                            Arg("interface", "string", None, False),
+                            Arg("version", "uint", None, False),
+                            Arg("id", "new_id", None, False)]
+    log("protocols loaded:", len(INTERFACES), "interfaces")
+
+
+def sig_for(iface, opcode, request):
+    ent = INTERFACES.get(iface) if iface else None
+    if ent is None:
+        return None
+    lst = ent[0] if request else ent[1]
+    return lst[opcode] if opcode < len(lst) else None
+
+
+def event_named(iface, name):
+    ent = INTERFACES.get(iface) if iface else None
+    if ent:
+        for sig in ent[1]:
+            if sig.name == name:
+                return sig
+    return None
+
+
+# ── wire кодек ─────────────────────────────────────────────────────────
+# Сообщение после парсинга: [obj, opcode, args|None, raw_body|None, fds]
+# args выровнены по сигнатуре; fd-аргументы — в fds (и int в args).
+
+class BadWire(Exception):
+    pass
+
+
+def _pad4(n):
+    return (-n) % 4
+
+
+def parse_body(body, sig, fdq):
+    """body без заголовка; fdq — deque готовых fd. Возвращает (args, fds)."""
+    args = []
+    fds = []
+    off = 0
+    size = len(body)
+    for a in sig.args:
+        t = a.type
+        if t == "int" or t == "fixed":
+            if off + 4 > size:
+                raise BadWire("short int")
+            args.append(struct.unpack_from("<i", body, off)[0])
+            off += 4
+        elif t in ("uint", "object", "new_id"):
+            if off + 4 > size:
+                raise BadWire("short uint")
+            args.append(struct.unpack_from("<I", body, off)[0])
+            off += 4
+        elif t == "string":
+            if off + 4 > size:
+                raise BadWire("short string")
+            ln = struct.unpack_from("<I", body, off)[0]
+            off += 4
+            if ln == 0:
+                args.append(None)
+                continue
+            if off + ln > size:
+                raise BadWire("string overrun")
+            raw = bytes(body[off:off + ln])
+            off += ln + _pad4(ln)
+            args.append(raw[:-1] if raw.endswith(b"\0") else raw)
+        elif t == "array":
+            if off + 4 > size:
+                raise BadWire("short array")
+            ln = struct.unpack_from("<I", body, off)[0]
+            off += 4
+            if off + ln > size:
+                raise BadWire("array overrun")
+            args.append(bytes(body[off:off + ln]))
+            off += ln + _pad4(ln)
+        elif t == "fd":
+            if not fdq:
+                raise BadWire("fd underrun at %s.%s" % (sig.name, a.name))
+            fd = fdq.popleft()
+            fds.append(fd)
+            args.append(fd)
+        else:
+            raise BadWire("unknown arg type %r" % t)
+    return args, fds
+
+
+def encode_body(sig, args):
+    out = bytearray()
+    fds = []
+    for a, v in zip(sig.args, args):
+        t = a.type
+        if t == "int" or t == "fixed":
+            out += struct.pack("<i", v)
+        elif t in ("uint", "object", "new_id"):
+            out += struct.pack("<I", v & 0xFFFFFFFF)
+        elif t == "string":
+            if v is None:
+                out += struct.pack("<I", 0)
+            else:
+                ln = len(v) + 1
+                out += struct.pack("<I", ln)
+                out += v + b"\0"
+                out += b"\0" * _pad4(ln)
+        elif t == "array":
+            out += struct.pack("<I", len(v))
+            out += v
+            out += b"\0" * _pad4(len(v))
+        elif t == "fd":
+            fds.append(v)
+        else:
+            raise BadWire("unknown arg type %r" % t)
+    return bytes(out), fds
+
+
+def encode_message(obj, opcode, sig, args):
+    body, fds = encode_body(sig, args)
+    hdr = struct.pack("<II", obj, ((len(body) + 8) << 16) | opcode)
+    return hdr + body, fds
+
+
+def encode_raw(obj, opcode, body):
+    return struct.pack("<II", obj, ((len(body) + 8) << 16) | opcode) + body
+
+
+# ── клиент ─────────────────────────────────────────────────────────────
+
+SYNTH_C_BASE = 0x40000000
+MAX_FDS = 128
+
+# Создание колбэков/токенов, которые нельзя replay-ить: завершаем сами.
+EPHEMERAL = {("wl_display", "sync"): "sync",
+             ("wl_surface", "frame"): "frame",
+             ("xdg_activation_v1", "get_token"): "token"}
+
+# Запросы, записываемые в журнал для replay (состояние объекта).
+STATEFUL = set()
+for _i, _names in {
+    "xdg_positioner": ["set_size", "set_anchor_rect", "set_anchor",
+                       "set_gravity", "set_constraint_adjustment"],
+    "xdg_toplevel": ["set_title", "set_app_id", "set_max_size",
+                     "set_min_size", "set_parent", "set_fullscreen",
+                     "set_maximized", "set_minimized"],
+    "xdg_surface": ["set_window_geometry"],
+    "wl_surface": ["set_buffer_scale", "set_buffer_transform",
+                   "set_opaque_region", "set_input_region"],
+    "wp_viewport": ["set_source", "set_destination"],
+    "zwp_linux_buffer_params_v1": ["add"],
+    "wp_cursor_shape_device_v1": ["set_shape"],
+    "wl_pointer": ["set_cursor"],
+    "wl_data_source": ["offer"],
+    "wl_shm_pool": ["resize"],
+    "wp_xdg_toplevel_decoration_v1": ["set_mode"],
+}.items():
+    for _n in _names:
+        STATEFUL.add((_i, _n))
+# Все запросы layer-surface — состояние (кроме ack_configure/destroy).
+STATEFUL_IFACE = {"zwlr_layer_surface_v1"}
+
+
+def new_iface_for(parent_iface, req_name, arg, args, sig):
+    if arg is not None and arg.interface:
+        return arg.interface
+    if parent_iface == "wl_display" and req_name == "get_registry":
+        return "wl_registry"
+    if parent_iface == "wl_surface" and req_name == "frame":
+        return "wl_callback"
+    if parent_iface == "wl_display" and req_name == "sync":
+        return "wl_callback"
+    if parent_iface == "xdg_activation_v1" and req_name == "get_token":
+        return "xdg_activation_token_v1"
+    return None
+
+
+class Client:
+    _next_id = 1
+
+    def __init__(self, csock, backend_path):
+        self.cid = Client._next_id
+        Client._next_id += 1
+        self.csock = csock
+        self.backend_path = backend_path
+        self.ssock = None
+        self.closed = False
+        self.state = "wait_backend"      # wait_backend|collect|replay|active
+        self.ever_connected = False
+        self.mapped = False              # True после первой миграции
+        self.had_backend = False
+        self.next_retry = 0.0
+        # входящие потоки
+        self.c_in = bytearray()
+        self.s_in = bytearray()
+        self.c_fdq = collections.deque()
+        self.s_fdq = collections.deque()
+        # исходящие сегменты: [bytearray, [(fd, close_after)], fds_sent]
+        self.c_out = collections.deque()
+        self.s_out = collections.deque()
+        # таблицы объектов
+        self.c_objs = {1: "wl_display"}
+        self.s_objs = {1: "wl_display"}
+        self.c_used_ever = {1}
+        self.used_s = {1}
+        self.cmap = {}
+        self.smap = {}
+        self.next_s = 2
+        self.next_c_synth = SYNTH_C_BASE
+        # replay
+        self.journal = []
+        self.journal_by_cid = {}
+        self.pending_cb = {}             # c_id -> kind (frame|sync|token)
+        self.pending_c = []              # распарсенные сообщения C на время миграции
+        self.s_pending = []
+        self.temp_reg_s = None
+        self.globals = {}
+        self.collect_deadline = 0.0
+        self.last_global_t = 0.0
+
+    def tag(self):
+        return "c%d" % self.cid
+
+    # -- аллокаторы --
+    def alloc_s(self):
+        n = self.next_s
+        while n in self.used_s or n == 1:
+            n += 1
+        self.next_s = n + 1
+        self.used_s.add(n)
+        return n
+
+    def alloc_c_synth(self):
+        n = self.next_c_synth
+        while n in self.c_used_ever:
+            n += 1
+        self.next_c_synth = n + 1
+        self.c_used_ever.add(n)
+        return n
+
+    # -- журнал --
+    def _template(self, sig, args, entry):
+        tmpl = []
+        for a, v in zip(sig.args, args):
+            if a.type == "object":
+                tmpl.append(("o", v))
+            elif a.type == "new_id":
+                tmpl.append(("n", v))
+            elif a.type == "fd":
+                try:
+                    rfd = os.dup(v)
+                except OSError:
+                    rfd = v
+                entry["retfds"].append(rfd)
+                tmpl.append(("f", rfd))
+            else:
+                tmpl.append(("v", v))
+        return tmpl
+
+    def _mark_dead(self, c_id):
+        self.pending_cb.pop(c_id, None)
+        self.c_objs.pop(c_id, None)
+        # journal_by_cid не трогаем: запись нужна replay как предок
+        # живых объектов (например, пул буферов после destroy пула).
+        entry = self.journal_by_cid.get(c_id)
+        if entry is not None:
+            entry["dead"] = True
+            for fd in entry.get("retfds", []):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            entry["retfds"] = []
+
+    def record_c(self, msg):
+        obj, opcode, args = msg[0], msg[1], msg[2]
+        if args is None:
+            return
+        iface = msg[6] if len(msg) > 6 else self.c_objs.get(obj)
+        sig = msg[5] if len(msg) > 5 else sig_for(iface, opcode, True)
+        if sig is None:
+            return
+        # wl_registry.bind — отдельная запись
+        if iface == "wl_registry" and sig.name == "bind":
+            if len(args) < 4:
+                vlog(self.tag(), "short bind args", len(args))
+                return
+            name_v, iface_s, ver_v, new_id = args[0], args[1], args[2], args[3]
+            entry = {"kind": "bind", "dead": False, "parent": obj,
+                     "c_new": new_id, "name": name_v,
+                     "iface": iface_s.decode("utf-8", "surrogateescape")
+                     if iface_s else "",
+                     "version": ver_v, "retfds": []}
+            self.journal.append(entry)
+            self.journal_by_cid[new_id] = entry
+            self.c_objs[new_id] = entry["iface"]
+            if not self.mapped:
+                self.s_objs[new_id] = entry["iface"]
+            self.c_used_ever.add(new_id)
+            return
+        new_idx = None
+        for i, a in enumerate(sig.args):
+            if a.type == "new_id":
+                new_idx = i
+                break
+        if new_idx is not None:
+            c_new = args[new_idx]
+            self.c_used_ever.add(c_new)
+            eph = EPHEMERAL.get((iface, sig.name))
+            if eph is not None:
+                self.pending_cb[c_new] = eph
+                self.c_objs[c_new] = new_iface_for(
+                    iface, sig.name, sig.args[new_idx], args, sig) or "wl_callback"
+                if not self.mapped:
+                    self.s_objs[c_new] = self.c_objs[c_new]
+                return
+            iface_new = new_iface_for(iface, sig.name, sig.args[new_idx],
+                                      args, sig)
+            if iface_new is None:
+                vlog(self.tag(), "unknown creation", iface, sig.name,
+                     "obj", c_new)
+                self.c_objs[c_new] = ""
+                return
+            entry = {"kind": "create", "dead": False, "parent": obj,
+                     "c_new": c_new, "iface_new": iface_new,
+                     "req": sig.name, "opcode": opcode, "sig": sig,
+                     "retfds": []}
+            entry["args"] = self._template(sig, args, entry)
+            self.journal.append(entry)
+            self.journal_by_cid[c_new] = entry
+            self.c_objs[c_new] = iface_new
+            if not self.mapped:
+                self.s_objs[c_new] = iface_new
+            return
+        if sig.destructor:
+            self._mark_dead(obj)
+            return
+        if (iface in STATEFUL_IFACE and sig.name != "ack_configure") or \
+           ((iface, sig.name) in STATEFUL):
+            entry = {"kind": "state", "dead": False, "parent": obj,
+                     "c_new": None, "req": sig.name, "opcode": opcode,
+                     "sig": sig, "retfds": []}
+            entry["args"] = self._template(sig, args, entry)
+            self.journal.append(entry)
+
+    # -- переписывание аргументов под целевой коннект --
+    def _rewrite_args(self, sig, args, to_s):
+        """Возвращает (out_args, out_fds, allocs_new) или None на дроп.
+        to_s=True: C->S (cmap), False: S->C (smap). allocs_new: [(new, target_id, arg)]"""
+        fwd = self.cmap if to_s else self.smap
+        out = []
+        outfds = []
+        allocs = []
+        for a, v in zip(sig.args, args):
+            if a.type == "object":
+                if v == 0:
+                    out.append(0)
+                elif v in fwd:
+                    out.append(fwd[v])
+                elif a.allow_null:
+                    out.append(0)
+                else:
+                    return None
+            elif a.type == "new_id":
+                if to_s:
+                    nv = self.alloc_s()
+                else:
+                    nv = self.alloc_c_synth()
+                allocs.append((v, nv, a))
+                out.append(nv)
+            elif a.type == "fd":
+                out.append(v)
+                outfds.append(v)
+            else:
+                out.append(v)
+        return out, outfds, allocs
+
+    def forward_c(self, msg):
+        obj, opcode, args, raw = msg[0], msg[1], msg[2], msg[3]
+        if not self.mapped:
+            seg = self._identity_seg(msg, True)
+            if seg:
+                self.s_out.append(seg)
+            return
+        if args is None:
+            vlog(self.tag(), "drop raw C msg obj", obj, "op", opcode)
+            return
+        iface = msg[6] if len(msg) > 6 else self.c_objs.get(obj)
+        sig = msg[5] if len(msg) > 5 else sig_for(iface, opcode, True)
+        if sig is None:
+            return
+        if iface == "wl_registry" and sig.name == "bind":
+            s_tgt = self.cmap.get(obj)
+            if s_tgt is None:
+                return
+            s_new = self.alloc_s()
+            iface_s = args[1]
+            out = [args[0], iface_s, args[2], s_new]
+            data, _ = encode_message(s_tgt, opcode, sig, out)
+            self.cmap[args[3]] = s_new
+            self.smap[s_new] = args[3]
+            self.s_objs[s_new] = iface_s.decode("utf-8", "surrogateescape") if iface_s else ""
+            self.s_out.append([bytearray(data), [], True])
+            return
+        if obj != 1:
+            s_tgt = self.cmap.get(obj)
+            if s_tgt is None:
+                vlog(self.tag(), "drop C msg unmapped obj", obj, iface)
+                return
+        else:
+            s_tgt = 1
+        rw = self._rewrite_args(sig, args, True)
+        if rw is None:
+            vlog(self.tag(), "drop C msg unmapped arg", iface, sig.name)
+            return
+        out, outfds, allocs = rw
+        data, _ = encode_message(s_tgt, opcode, sig, out)
+        self.s_out.append([bytearray(data), [(f, True) for f in outfds], False])
+        for c_new, s_new, a in allocs:
+            self.cmap[c_new] = s_new
+            self.smap[s_new] = c_new
+            self.s_objs[s_new] = a.interface or self.c_objs.get(c_new, "")
+        if sig.destructor and obj != 1:
+            self.cmap.pop(obj, None)
+            self.smap.pop(s_tgt, None)
+
+    def forward_s(self, msg):
+        obj, opcode, args, raw = msg[0], msg[1], msg[2], msg[3]
+        iface = msg[6] if len(msg) > 6 else self.s_objs.get(obj)
+        sig = msg[5] if len(msg) > 5 else (sig_for(iface, opcode, False)
+                                           if args is not None else None)
+        if not self.mapped:
+            # трекинг server-created объектов и завершения колбэков
+            if sig is not None:
+                for a, v in zip(sig.args, args):
+                    if a.type == "new_id":
+                        self.c_objs[v] = a.interface or ""
+                        self.s_objs[v] = a.interface or ""
+                        self.c_used_ever.add(v)
+                if iface == "wl_callback" and sig.name == "done":
+                    self.pending_cb.pop(obj, None)
+            seg = self._identity_seg(msg, False)
+            if seg:
+                self.c_out.append(seg)
+            return
+        if obj != 1:
+            c_tgt = self.smap.get(obj)
+            if c_tgt is None:
+                vlog(self.tag(), "drop S ev unmapped obj", obj, iface)
+                return
+        else:
+            c_tgt = 1
+        if sig is None:
+            return
+        if iface == "wl_display" and sig.name == "delete_id":
+            c_del = self.smap.get(args[0])
+            if c_del is None:
+                return
+            data, _ = encode_message(1, opcode, sig, [c_del])
+            self.c_out.append([bytearray(data), [], True])
+            return
+        rw = self._rewrite_args(sig, args, False)
+        if rw is None:
+            vlog(self.tag(), "drop S ev unmapped arg", iface, sig.name)
+            return
+        out, outfds, allocs = rw
+        data, _ = encode_message(c_tgt, opcode, sig, out)
+        self.c_out.append([bytearray(data), [(f, True) for f in outfds], False])
+        for s_new, c_new, a in allocs:
+            self.smap[s_new] = c_new
+            self.cmap[c_new] = s_new
+            self.s_objs[s_new] = a.interface or ""
+            self.c_objs[c_new] = a.interface or ""
+        if iface == "wl_callback" and sig.name == "done":
+            self.pending_cb.pop(c_tgt, None)
+
+    def _identity_seg(self, msg, to_s):
+        obj, opcode, args, raw, fds = msg[0], msg[1], msg[2], msg[3], msg[4]
+        sig = msg[5] if len(msg) > 5 else None
+        if args is None or sig is None:
+            if raw is None:
+                vlog(self.tag(), "identity seg without raw/sig, drop",
+                     obj, opcode)
+                return None
+            return [bytearray(encode_raw(obj, opcode, raw)),
+                    [(f, True) for f in fds], False]
+        data, efds = encode_message(obj, opcode, sig, args)
+        return [bytearray(data), [(f, True) for f in efds], False]
+
+    # -- replay журнала на новое соединение --
+    def build_replay(self):
+        self.cmap = {1: 1}
+        self.smap = {1: 1}
+        # Живые объекты + их предки: пул, удалённый клиентом ПОСЛЕ создания
+        # буферов, всё равно нужен как родитель в replay.
+        wanted = set()
+        for e in self.journal:
+            if e["kind"] == "create" and not e.get("dead"):
+                cur = e
+                while cur is not None and cur.get("c_new") is not None:
+                    if cur["c_new"] in wanted:
+                        break
+                    wanted.add(cur["c_new"])
+                    cur = self.journal_by_cid.get(cur.get("parent"))
+        for entry in self.journal:
+            if entry.get("dead"):
+                continue
+            kind = entry["kind"]
+            sig = entry.get("sig")
+            out = []
+            outfds = []
+            ok = True
+            alloc = None
+            if kind == "bind":
+                parent_s = self.cmap.get(entry["parent"])
+                g = self.globals.get(entry["name"])
+                if parent_s is None or g is None:
+                    continue
+                g_iface, g_ver = g
+                if g_iface != entry["iface"]:
+                    continue
+                ver = min(entry["version"], g_ver)
+                s_new = self.alloc_s()
+                out = [entry["name"], entry["iface"].encode(
+                    "utf-8", "surrogateescape"), ver, s_new]
+                data, _ = encode_message(parent_s, 0, sig_for(
+                    "wl_registry", 0, True), out)
+                self.s_out.append([bytearray(data), [], True])
+                self.cmap[entry["c_new"]] = s_new
+                self.smap[s_new] = entry["c_new"]
+                self.s_objs[s_new] = entry["iface"]
+                continue
+            if kind == "create" and entry["c_new"] not in wanted:
+                continue
+            # create / state: цель запроса — parent в обеих записях
+            tgt_c = entry["parent"]
+            parent_s = self.cmap.get(tgt_c)
+            if parent_s is None:
+                continue
+            for a, tv in zip(sig.args, entry["args"]):
+                t, v = tv
+                if t == "o":
+                    if v == 0:
+                        out.append(0)
+                    elif v in self.cmap:
+                        out.append(self.cmap[v])
+                    elif a.allow_null:
+                        out.append(0)
+                    else:
+                        ok = False
+                        break
+                elif t == "n":
+                    alloc = v
+                    out.append(-1)  # placeholder под s_new
+                elif t == "f":
+                    out.append(v)
+                    outfds.append((v, False))
+                else:
+                    out.append(v)
+            if not ok:
+                continue
+            if alloc is not None:
+                s_new = self.alloc_s()
+                # подставить s_new в позицию new_id
+                for i, tv in enumerate(entry["args"]):
+                    if tv[0] == "n":
+                        out[i] = s_new
+                        break
+            data, _ = encode_message(parent_s, entry["opcode"], sig, out)
+            self.s_out.append([bytearray(data), outfds, False])
+            if kind == "create":
+                self.cmap[entry["c_new"]] = s_new
+                self.smap[s_new] = entry["c_new"]
+                self.s_objs[s_new] = entry["iface_new"]
+        vlog(self.tag(), "replay built:", len(self.s_out), "segs,",
+             len(self.cmap), "objects mapped")
+
+    def finish_activation(self):
+        # завершаем висящие колбэки/токены синтезом doneevent клиенту
+        now_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        for c_id, kind in list(self.pending_cb.items()):
+            if kind == "token":
+                iface = self.c_objs.get(c_id) or "xdg_activation_token_v1"
+                sig = event_named(iface, "done")
+                if sig is not None:
+                    data, _ = encode_message(c_id, list(
+                        INTERFACES[iface][1]).index(sig), sig, [b""])
+                    self.c_out.append([bytearray(data), [], True])
+            else:
+                sig = event_named("wl_callback", "done")
+                if sig is not None:
+                    data, _ = encode_message(c_id, 0, sig, [now_ms])
+                    self.c_out.append([bytearray(data), [], True])
+            self.pending_cb.pop(c_id, None)
+            self.c_objs.pop(c_id, None)
+        self.mapped = True
+        self.state = "active"
+        pending, self.pending_c = self.pending_c, []
+        for msg in pending:
+            self.forward_c(msg)
+        sp, self.s_pending = self.s_pending, []
+        for msg in sp:
+            self.forward_s(msg)
+        log(self.tag(), "migrated OK, pending flushed:", len(pending))
+
+    def close_retained(self):
+        for entry in self.journal:
+            for fd in entry.get("retfds", []):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            entry["retfds"] = []
+        self.journal = []
+        self.journal_by_cid = {}
+
+
+# ── event loop ─────────────────────────────────────────────────────────
+
+sel = selectors.DefaultSelector()
+clients = {}          # cid -> Client
+listen_sock = None
+BACKEND_PATH = ""
+PUBLIC_PATH = ""
+
+
+def _close_fds(fds):
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _ancillary(fds):
+    arr = array.array("i", [f for f, _ in fds])
+    return [(socket.SOL_SOCKET, socket.SCM_RIGHTS, arr.tobytes())]
+
+
+def try_send(sock, segs):
+    """Возвращает True если всё отправлено. Бросает OSError на ошибке."""
+    while segs:
+        data, fds, sent = segs[0]
+        try:
+            if fds and not sent:
+                n = sock.sendmsg([bytes(data)], _ancillary(fds))
+            else:
+                n = sock.send(bytes(data))
+        except BlockingIOError:
+            return False
+        if n <= 0:
+            return False
+        if not sent:
+            for fd, close_after in fds:
+                if close_after:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            segs[0][2] = True
+            segs[0][1] = []
+        del segs[0][0][:n]
+        if not segs[0][0]:
+            segs.popleft()
+    return True
+
+
+def refresh(cl):
+    if cl.closed:
+        return
+    try:
+        ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if cl.c_out else 0)
+        sel.modify(cl.csock, ev, ("c", cl))
+    except Exception:
+        pass
+    if cl.ssock is not None and not cl.closed:
+        if cl.state == "wait_backend":
+            ev = selectors.EVENT_WRITE
+            data = ("connect", cl)
+        else:
+            ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if cl.s_out else 0)
+            data = ("s", cl)
+        try:
+            sel.modify(cl.ssock, ev, data)
+        except Exception:
+            pass
+    elif cl.ssock is not None:
+        pass
+
+
+def close_client(cl):
+    if cl.closed:
+        return
+    cl.closed = True
+    for s in (cl.csock, cl.ssock):
+        if s is not None:
+            try:
+                sel.unregister(s)
+            except Exception:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+    _close_fds(list(cl.c_fdq))
+    _close_fds(list(cl.s_fdq))
+    for msg in cl.pending_c:
+        _close_fds(msg[4])
+    for seg in list(cl.c_out) + list(cl.s_out):
+        for fd, ca in seg[1]:
+            if ca:  # retained fd replay-сегментов закрывает close_retained
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    cl.close_retained()
+    clients.pop(cl.cid, None)
+    log(cl.tag(), "client closed")
+
+
+def start_migration(cl, why):
+    if cl.closed or (cl.state == "wait_backend" and cl.ssock is None):
+        return
+    log(cl.tag(), "backend lost (%s), migrating" % why)
+    if cl.ssock is not None:
+        try:
+            sel.unregister(cl.ssock)
+        except Exception:
+            pass
+        try:
+            cl.ssock.close()
+        except OSError:
+            pass
+        cl.ssock = None
+    _close_fds(list(cl.s_fdq))
+    cl.s_fdq.clear()
+    cl.s_in = bytearray()
+    cl.cmap = {}
+    cl.smap = {}
+    cl.s_objs = {1: "wl_display"}
+    cl.used_s = {1}
+    cl.next_s = 2
+    cl.temp_reg_s = None
+    cl.s_pending = []
+    cl.s_out.clear()
+    cl.state = "wait_backend"
+    cl.next_retry = time.monotonic()
+    refresh(cl)
+
+
+def try_backend_connect(cl):
+    if cl.closed or cl.ssock is not None:
+        return
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        rc = s.connect_ex(cl.backend_path)
+    except OSError:
+        rc = errno.ECONNREFUSED
+    if rc == 0:
+        cl.ssock = s
+        sel.register(s, selectors.EVENT_READ, ("s", cl))
+        on_backend_connected(cl)
+        return
+    if rc not in (errno.EINPROGRESS, errno.EAGAIN, errno.EWOULDBLOCK):
+        s.close()
+        cl.next_retry = time.monotonic() + 0.05
+        return
+    cl.ssock = s
+    cl.state = "wait_backend"
+    sel.register(s, selectors.EVENT_WRITE, ("connect", cl))
+
+
+def on_backend_connected(cl):
+    if not getattr(cl, "ever_connected", False):
+        cl.ever_connected = True
+        cl.state = "active"
+        cl.mapped = False
+        pending, cl.pending_c = cl.pending_c, []
+        for msg in pending:
+            cl.forward_c(msg)
+        log(cl.tag(), "backend connected (identity), flushed", len(pending))
+        return
+    # миграция: собираем глобалы через временный registry
+    cl.state = "collect"
+    cl.globals = {}
+    cl.temp_reg_s = cl.alloc_s()
+    cl.s_objs[cl.temp_reg_s] = "wl_registry"
+    gs = 1
+    sig = sig_for("wl_display", 1, True)
+    for i, s in enumerate(INTERFACES.get("wl_display", ([], []))[0]):
+        if s.name == "get_registry":
+            gs = i
+            sig = s
+            break
+    data, _ = encode_message(1, gs, sig, [cl.temp_reg_s])
+    cl.s_out.append([bytearray(data), [], True])
+    cl.collect_deadline = time.monotonic() + 0.3
+    cl.last_global_t = time.monotonic()
+    log(cl.tag(), "backend reconnected, collecting globals")
+
+
+def drain(cl, direction):
+    """Парсит входящий поток; возвращает False если коннект мёртв."""
+    if direction == "c":
+        inbuf, fdq, objs = cl.c_in, cl.c_fdq, cl.c_objs
+    else:
+        inbuf, fdq, objs = cl.s_in, cl.s_fdq, cl.s_objs
+    while len(inbuf) >= 8:
+        obj, word = struct.unpack_from("<II", inbuf, 0)
+        size = word >> 16
+        opcode = word & 0xFFFF
+        if size < 8 or size > (1 << 24):
+            log(cl.tag(), "bad wire size", size, "dir", direction)
+            return False
+        if len(inbuf) < size:
+            return True
+        body = bytes(inbuf[8:size])
+        del inbuf[:size]
+        iface = objs.get(obj)
+        sig = sig_for(iface, opcode, direction == "c")
+        if VERBOSE:
+            vlog(cl.tag(), direction, "obj", obj, "iface", iface,
+                 "op", opcode, sig.name if sig else "RAW")
+        if sig is None:
+            if VERBOSE:
+                vlog(cl.tag(), "raw", direction, iface, obj, opcode)
+            msg = [obj, opcode, None, body, [], None, iface]
+        else:
+            try:
+                args, fds = parse_body(body, sig, fdq)
+            except BadWire as e:
+                log(cl.tag(), "wire error", direction, e,
+                    "obj", obj, "op", opcode, "iface", iface,
+                    "sig", sig.name, "body", body[:48].hex())
+                return False
+            # sig/iface кладём в сообщение сразу: record_c может удалить
+            # объект из таблиц (destroy), повторный лукup потом врёт.
+            msg = [obj, opcode, args, None, fds, sig, iface]
+        if direction == "c":
+            cl.record_c(msg)
+            if cl.state == "active" and cl.ssock is not None:
+                cl.forward_c(msg)
+            else:
+                cl.pending_c.append(msg)
+                if len(cl.pending_c) > 200000:
+                    log(cl.tag(), "pending overflow, dropping client")
+                    return False
+        else:
+            on_s_msg(cl, msg)
+    return True
+
+
+def on_s_msg(cl, msg):
+    obj, opcode, args = msg[0], msg[1], msg[2]
+    if cl.temp_reg_s is not None and obj == cl.temp_reg_s:
+        if args is not None and len(args) >= 3:
+            sig = sig_for("wl_registry", opcode, False)
+            if sig is not None and sig.name == "global":
+                cl.globals[args[0]] = (args[1].decode("utf-8", "surrogateescape")
+                                       if args[1] else "", args[2])
+                cl.last_global_t = time.monotonic()
+            elif sig is not None and sig.name == "global_remove":
+                cl.globals.pop(args[0], None)
+        return
+    if cl.state in ("collect", "replay"):
+        iface = cl.s_objs.get(obj)
+        sig = sig_for(iface, opcode, False) if args is not None else None
+        if iface == "wl_registry" and sig is not None and \
+                sig.name in ("global", "global_remove"):
+            return  # дубли глобалов на replay-registry — дропаем
+        cl.s_pending.append(msg)
+        return
+    cl.forward_s(msg)
+
+
+def recv_into(cl, direction):
+    sock = cl.csock if direction == "c" else cl.ssock
+    inbuf = cl.c_in if direction == "c" else cl.s_in
+    fdq = cl.c_fdq if direction == "c" else cl.s_fdq
+    while True:
+        try:
+            data, anc, flags, _addr = sock.recvmsg(
+                65536, socket.CMSG_SPACE(MAX_FDS * 4))
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        if flags & getattr(socket, "MSG_CTRUNC", 0):
+            log(cl.tag(), "MSG_CTRUNC", direction)
+            return False
+        if not data:
+            return False
+        for level, typ, adata in anc:
+            if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                fds = array.array("i")
+                usable = len(adata) - (len(adata) % fds.itemsize)
+                fds.frombytes(adata[:usable])
+                fdq.extend(int(f) for f in fds)
+        inbuf += data
+        if len(data) < 65536:
+            return True
+
+
+def handle_c(cl):
+    if not recv_into(cl, "c"):
+        close_client(cl)
+        return
+    if not drain(cl, "c"):
+        close_client(cl)
+        return
+    if cl.s_out:
+        try:
+            try_send(cl.ssock, cl.s_out)
+        except OSError:
+            start_migration(cl, "send to backend failed")
+    refresh(cl)
+
+
+def handle_s(cl):
+    if cl.ssock is None:
+        return
+    if not recv_into(cl, "s"):
+        start_migration(cl, "backend EOF")
+        return
+    if not drain(cl, "s"):
+        start_migration(cl, "backend wire error")
+        return
+    if cl.c_out:
+        try:
+            try_send(cl.csock, cl.c_out)
+        except OSError:
+            close_client(cl)
+            return
+    refresh(cl)
+
+
+def tick(now):
+    for cl in list(clients.values()):
+        if cl.closed:
+            continue
+        if cl.state == "wait_backend" and cl.ssock is None and now >= cl.next_retry:
+            try_backend_connect(cl)
+        elif cl.state == "collect":
+            if (cl.globals and now - cl.last_global_t > 0.03) or \
+               now > cl.collect_deadline:
+                cl.state = "replay"
+                cl.build_replay()
+                log(cl.tag(), "replay sent, globals:", len(cl.globals))
+        elif cl.state == "replay" and cl.ssock is not None and not cl.s_out:
+            cl.finish_activation()
+        if cl.s_out and cl.ssock is not None:
+            try:
+                try_send(cl.ssock, cl.s_out)
+            except OSError:
+                start_migration(cl, "send failed in tick")
+                continue
+        if cl.c_out and not cl.closed:
+            try:
+                try_send(cl.csock, cl.c_out)
+            except OSError:
+                close_client(cl)
+                continue
+        refresh(cl)
+
+
+def main():
+    global VERBOSE, BACKEND_PATH, PUBLIC_PATH, listen_sock
+    ap = argparse.ArgumentParser(prog="oxide-proxy")
+    ap.add_argument("--public", default=os.environ.get(
+        "OXIDE_PROXY_PUBLIC"), help="публичный сокет (default: $XDG_RUNTIME_DIR/wayland-1)")
+    ap.add_argument("--backend", default=os.environ.get(
+        "OXIDE_PROXY_BACKEND"), help="backend-сокет oxide (default: $XDG_RUNTIME_DIR/oxide-backend.sock)")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    VERBOSE = args.verbose
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    PUBLIC_PATH = args.public or os.path.join(runtime, "wayland-1")
+    BACKEND_PATH = args.backend or os.path.join(runtime, "oxide-backend.sock")
+
+    load_protocols()
+
+    try:
+        os.unlink(PUBLIC_PATH)
+    except FileNotFoundError:
+        pass
+    listen_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listen_sock.setblocking(False)
+    listen_sock.bind(PUBLIC_PATH)
+    os.chmod(PUBLIC_PATH, 0o700)
+    listen_sock.listen(64)
+    sel.register(listen_sock, selectors.EVENT_READ, ("listen", None))
+    log("listening public:", PUBLIC_PATH, "backend:", BACKEND_PATH)
+
+    while True:
+        events = sel.select(timeout=0.05)
+        for key, mask in events:
+            kind, cl = key.data
+            if kind == "listen":
+                while True:
+                    try:
+                        csock, _ = listen_sock.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    csock.setblocking(False)
+                    ncl = Client(csock, BACKEND_PATH)
+                    ncl.ever_connected = False
+                    clients[ncl.cid] = ncl
+                    sel.register(csock, selectors.EVENT_READ, ("c", ncl))
+                    log(ncl.tag(), "client connected")
+                    try_backend_connect(ncl)
+            elif kind == "c":
+                try:
+                    handle_c(cl)
+                except Exception:
+                    log(cl.tag(), "handler error, closing client:")
+                    traceback.print_exc(file=sys.stderr)
+                    close_client(cl)
+            elif kind == "s":
+                if mask & selectors.EVENT_WRITE and cl.state == "wait_backend":
+                    err = cl.ssock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if err == 0:
+                        sel.modify(cl.ssock, selectors.EVENT_READ, ("s", cl))
+                        on_backend_connected(cl)
+                    else:
+                        try:
+                            sel.unregister(cl.ssock)
+                        except Exception:
+                            pass
+                        cl.ssock.close()
+                        cl.ssock = None
+                        cl.next_retry = time.monotonic() + 0.05
+                    continue
+                try:
+                    if cl.s_out and cl.ssock is not None:
+                        try_send(cl.ssock, cl.s_out)
+                    handle_s(cl)
+                except Exception:
+                    log(cl.tag(), "backend handler error, migrating:")
+                    traceback.print_exc(file=sys.stderr)
+                    start_migration(cl, "handler error")
+            elif kind == "connect":
+                err = cl.ssock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err == 0:
+                    sel.modify(cl.ssock, selectors.EVENT_READ, ("s", cl))
+                    on_backend_connected(cl)
+                else:
+                    try:
+                        sel.unregister(cl.ssock)
+                    except Exception:
+                        pass
+                    cl.ssock.close()
+                    cl.ssock = None
+                    cl.next_retry = time.monotonic() + 0.05
+        try:
+            tick(time.monotonic())
+        except Exception:
+            log("tick error:")
+            traceback.print_exc(file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
+
+
