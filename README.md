@@ -344,3 +344,7 @@ oxide msg action quit
 - `view.c`, `xdg_shell.c`, `xwayland.c` — окна и метаданные.
 
 Лицензия — см. [LICENSE](LICENSE). Проект вырос из Cage © Jente Hidskes.
+
+## OxiEcosystem
+
+Стиль — **Nord + No-round** (`oxi-does-dev/OxiEcosystem`, DESIGN.md там же): палитра Nord, радиусы 0. См. OxiEcosystem/README.md в Projex для карты экосистемы (oxide ↔ rocksy-shell ↔ openschool ↔ xiboard).

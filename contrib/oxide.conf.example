@@ -32,6 +32,7 @@ float_min_height = 100
 divider_hit_width = 7
 
 [decoration]
+# OxiEcosystem Nord: фокус nord8, обычный nord3; радиусов нет.
 active_border_color = #88C0D0    # #RRGGBB[AA] or Hypr's 0xAARRGGBB
 inactive_border_color = #4C566A
 border_enabled = true
@@ -72,7 +73,7 @@ follow_mouse = 0            # 0 = click-to-focus (default), 1/2 = focus under cu
 [misc]
 terminal = kitty
 terminal_alt = alacritty
-lock = swaylock -f -c 0a0f0f --grace-sec 2 -K
+lock = swaylock -f -c 2E3440 --grace-sec 2 -K
 volume_up = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+
 volume_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
 volume_mute = wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
