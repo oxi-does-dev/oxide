@@ -345,6 +345,10 @@ oxide msg action quit
 
 Лицензия — см. [LICENSE](LICENSE). Проект вырос из Cage © Jente Hidskes.
 
-## OxiEcosystem
+## Экосистема Oxi
 
-Стиль — **Nord + No-round** (`oxi-does-dev/OxiEcosystem`, DESIGN.md там же): палитра Nord, радиусы 0. См. OxiEcosystem/README.md в Projex для карты экосистемы (oxide ↔ rocksy-shell ↔ openschool ↔ xiboard).
+Стиль — **Nord + No-round**: палитра Nord, радиусы 0. Карта экосистемы и
+общие соглашения — в репозитории [oxi](https://github.com/oxi-does-dev/oxi).
+Соседние проекты: [Rocksy Shell](https://github.com/oxi-does-dev/rocksy-shell),
+[OpenSchool](https://github.com/oxi-does-dev/openschool),
+[xiboard](https://github.com/oxi-does-dev/xiboard).
